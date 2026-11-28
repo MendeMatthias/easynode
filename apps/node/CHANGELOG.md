@@ -19,16 +19,36 @@ stays BTX v0.34.16; nothing changes for a node that only syncs or signs.
   opened to other machines (Settings: witness address `0.0.0.0` or any other
   address that is not this machine only) now answers
   `/tx/<txid>/status`, `/hex`, `/merkle-proof`, `/outspend/<vout>` and
-  `/block/<hash>/header`, byte for byte as Esplora (electrs) does, so any
-  easyNode can be one of those servers. A pruned node can do it too: it
-  answers from the blocks it still holds, and says "not found" (404) or "not
-  ready yet" (503) for anything else instead of guessing. On the default
-  loopback address nothing changes and no index is built.
-- **Behind a Cloudflare tunnel each visitor has its own rate limit.** The
-  public front (`deploy/esplora`) used to count the whole internet as one
-  client when it sat behind a tunnel; it now limits each client separately.
+  `/block/<hash>/header` in Esplora's (electrs') formats. Where it cannot be
+  sure it says so rather than copy electrs: an unknown transaction is "not
+  found" (404) where electrs says `{"confirmed":false}`, an output it cannot
+  place is 404 where electrs says `{"spent":false}`, and uppercase ids are
+  refused. A pruned node can do it too: it answers from the blocks it still
+  holds, and says "not found" (404) or "not ready yet" (503) for anything
+  else instead of guessing. On the default loopback address nothing changes
+  and no index is built.
+- **What this does not do on its own.** Swap wallets ask the servers on
+  their own built-in list, and a wallet in a browser needs HTTPS and CORS,
+  which the app's public witness address does not provide. To serve wallets,
+  put the Esplora front (`deploy/esplora`) and a public name in front of it,
+  as witness-1.easybtx.com does.
+- **"Unspent" and "not confirmed" only from a node that is keeping up.** The
+  node's newest block must be under 30 minutes old and it must have at least
+  one outbound peer; otherwise those answers are 503. A node that lost its
+  network keeps looking caught up to every other check.
+- **The Esplora front limits each client, and the whole front.** This is the
+  front `deploy/esplora` installs and the app's Esplora mode runs. Each
+  client may make 20 requests a second (it was 200 per 10 seconds), and the
+  whole front 200 a second (`BTX_ESPLORA_MAX_RPS`). Behind a Cloudflare tunnel
+  the front tells clients apart by Cloudflare's header, trusted only on a unix
+  socket the tunnel connects to (`BTX_ESPLORA_BIND`), never over TCP.
+- **The witness cannot be tied up by idle connections**, and its swap index
+  keeps a node connection of its own, so a flood of requests cannot stop it
+  following the chain.
 - **The swap index rebuilds itself when a block it needs was pruned** once
-  the node has really pruned past it, so it cannot loop.
+  the node has really pruned past it, so it cannot loop. On a node started
+  from a snapshot it starts above the snapshot, and it never holds more than
+  1.5 million entries (about 240 MiB), dropping its oldest blocks first.
 
 
 ## [0.9.1] - 2026-11-27 · linux + windows (no mac build; the mac stays on the version it has)

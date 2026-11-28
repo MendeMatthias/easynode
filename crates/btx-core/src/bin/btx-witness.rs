@@ -35,7 +35,7 @@
 //! answered every route confidently while not recording spends.
 
 use btx_core::rpc::RpcClient;
-use btx_core::swap_index::{DEFAULT_WINDOW, MIN_WINDOW};
+use btx_core::swap_index::{parse_window, DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
 use btx_core::witness::{WitnessOptions, WitnessServer, WITNESS_ADDR};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,14 +92,12 @@ async fn main() {
                 // decimal, in range. A typo must not silently become the
                 // default.
                 let v = args.next().unwrap_or_default();
-                match v.parse::<u32>() {
-                    Ok(n) if n >= MIN_WINDOW && !v.starts_with('0') => {
-                        opts.swap_window = Some(n);
-                    }
-                    _ => {
+                match parse_window(&v) {
+                    Some(n) => opts.swap_window = Some(n),
+                    None => {
                         eprintln!(
-                            "--swap-window needs a number of blocks, at least {MIN_WINDOW} \
-                             (default {DEFAULT_WINDOW}); got '{v}'"
+                            "--swap-window needs a number of blocks from {MIN_WINDOW} to \
+                             {MAX_WINDOW} (default {DEFAULT_WINDOW}); got '{v}'"
                         );
                         std::process::exit(2);
                     }

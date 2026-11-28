@@ -55,6 +55,12 @@ HASH=aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233
 WORK="$(mktemp -d)"
 RUN="$WORK/run"
 mkdir -p "$RUN"
+# The front listens on TCP AND on a unix socket, as a deployment behind a
+# tunnel does: requests on the socket may name their client, TCP ones never.
+SOCK="$WORK/front.sock"
+BIND_LINE="bind 127.0.0.1 unix/$SOCK|0600"
+# A small total, so the test can exceed it without being a load test.
+MAX_RPS=50
 pids=()
 cleanup() {
   for p in "${pids[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
@@ -139,6 +145,7 @@ python3 "$WORK/electrs_stub.py" & pids+=($!)
 python3 "$WORK/btxd_stub.py" & pids+=($!)
 
 echo "── the template is valid Caddy configuration ──"
+# First as the app runs it: no bind line, Caddy's own choice of address.
 if BTX_ESPLORA_HOST="http://127.0.0.1:$FRONT_PORT" BTX_ESPLORA_RUN="$RUN" \
      BTX_ESPLORA_ELECTRS="127.0.0.1:$ELECTRS_PORT" BTX_ESPLORA_BTXD_RPC="127.0.0.1:$BTXD_PORT" \
      "$CADDY" validate --config "$TEMPLATE" --adapter caddyfile >"$WORK/validate.log" 2>&1; then
@@ -148,9 +155,20 @@ else
   sed 's/^/        /' "$WORK/validate.log" | tail -12
   echo; echo "  passed $pass, failed $fail"; exit 1
 fi
+if BTX_ESPLORA_HOST="http://127.0.0.1:$FRONT_PORT" BTX_ESPLORA_RUN="$RUN" \
+     BTX_ESPLORA_ELECTRS="127.0.0.1:$ELECTRS_PORT" BTX_ESPLORA_BTXD_RPC="127.0.0.1:$BTXD_PORT" \
+     BTX_ESPLORA_BIND="$BIND_LINE" BTX_ESPLORA_MAX_RPS="$MAX_RPS" \
+     "$CADDY" validate --config "$TEMPLATE" --adapter caddyfile >"$WORK/validate.log" 2>&1; then
+  ok "and as a tunnel's front runs it, bound to a unix socket as well"
+else
+  bad "caddy validate REJECTED Caddyfile.template with BTX_ESPLORA_BIND set"
+  sed 's/^/        /' "$WORK/validate.log" | tail -12
+  echo; echo "  passed $pass, failed $fail"; exit 1
+fi
 
 BTX_ESPLORA_HOST="http://127.0.0.1:$FRONT_PORT" BTX_ESPLORA_RUN="$RUN" \
   BTX_ESPLORA_ELECTRS="127.0.0.1:$ELECTRS_PORT" BTX_ESPLORA_BTXD_RPC="127.0.0.1:$BTXD_PORT" \
+  BTX_ESPLORA_BIND="$BIND_LINE" BTX_ESPLORA_MAX_RPS="$MAX_RPS" \
   "$CADDY" run --config "$TEMPLATE" --adapter caddyfile >"$WORK/caddy.log" 2>&1 & pids+=($!)
 
 up=0
@@ -237,64 +255,107 @@ case "$rpc2" in
   *) ok "POST to a /rest/block/ path does not reach btxd either (the matcher is GET-only)" ;;
 esac
 
+# Requests from one python process, on one kept-alive connection per step:
+# bursts must outrun the 1 s window they test, which separate curl processes do
+# not reliably do. Each step is [transport, count, header]: transport "tcp" or
+# "unix", header "" (none), "fixed:<ip>" or "distinct" (a new client each time).
+# Prints {"ms": total, "steps": [{"<status>": count, ...}, ...]}.
+cat > "$WORK/burst.py" <<'PY'
+import http.client, json, socket, sys, time
+port, sock, steps = int(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
+class Unix(http.client.HTTPConnection):
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(sock)
+        self.sock = s
+t0, out = time.monotonic(), []
+for i, (transport, n, header) in enumerate(steps):
+    cls = Unix if transport == "unix" else http.client.HTTPConnection
+    c, codes = cls("127.0.0.1", port, timeout=5), {}
+    for k in range(n):
+        h = {}
+        if header.startswith("fixed:"):
+            h["Cf-Connecting-IP"] = header[6:]
+        elif header == "distinct":
+            h["Cf-Connecting-IP"] = "10.%d.%d.%d" % (i, k // 250, k % 250 + 1)
+        c.request("GET", "/blocks/tip/height?step=%d&n=%d" % (i, k), headers=h)
+        r = c.getresponse()
+        r.read()
+        codes[str(r.status)] = codes.get(str(r.status), 0) + 1
+    c.close()
+    out.append(codes)
+print(json.dumps({"ms": int((time.monotonic() - t0) * 1000), "steps": out}))
+PY
+burst() { python3 "$WORK/burst.py" "$FRONT_PORT" "$SOCK" "$1" 2>&1; }
+# field <json> <step> <status>  |  field <json> ms
+field() {
+  python3 -c 'import json,sys
+d = json.loads(sys.argv[1])
+print(d["ms"] if sys.argv[2] == "ms" else d["steps"][int(sys.argv[2])].get(sys.argv[3], 0))' "$@" 2>/dev/null || echo "?"
+}
+
 echo
-echo "── the rate limit is real ──"
-# 200 events per 10s per client; the 250th request in one burst must be refused.
-# ONE curl process, 300 requests through its URL globbing: the burst has to
-# be faster than the window it is meant to exceed. 250 separate curl
-# processes took ~12 s on this box, so a 200-per-10 s sliding window never
-# saw more than ~200 at once and a WORKING rate limit reported as absent.
-burst_start=$SECONDS
-codes="$(curl -sS -o /dev/null -m 30 -w '%{http_code}\n' "$F/blocks/tip/height?burst=[1-300]" \
-  2>/dev/null | sort | uniq -c | tr '\n' ' ')"
-burst_secs=$((SECONDS - burst_start))
-if printf '%s' "$codes" | grep -q '429'; then
-  ok "a 300-request burst in ${burst_secs}s is throttled ($codes)"
-elif [ "$burst_secs" -ge 10 ]; then
-  # Inconclusive rather than a failure: the burst outran its own window.
-  info "burst took ${burst_secs}s, longer than the 10s window ($codes) — inconclusive, not a failure"
+echo "── the socket a tunnel uses is its owner's alone ──"
+mode="$(python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode))[2:])' "$SOCK" 2>/dev/null)"
+[ "$mode" = "600" ] && ok "the front's unix socket is mode 600" || bad "the front's unix socket is mode '$mode', expected 600"
+
+echo
+echo "── one client is throttled, and over TCP a header changes nothing ──"
+# 20 events per 1 s per client. Then, from the same TCP client, a request that
+# names another client in Cf-Connecting-IP: over TCP the header must NOT pick a
+# fresh bucket. 0.9.2's first build trusted it from all of loopback, which any
+# local process, port forward or (under WSL's mirrored networking) Windows
+# program could use to have no limit at all.
+sleep 2
+r="$(burst '[["tcp",60,""],["tcp",1,"fixed:198.51.100.7"]]')"
+ms="$(field "$r" ms)"; a="$(field "$r" 0 429)"; b="$(field "$r" 1 429)"
+if [ "$ms" = "?" ]; then
+  bad "the burst client failed: $r"
+elif [ "$ms" -ge 900 ]; then
+  info "the burst took ${ms} ms, too close to the 1 s window ($r) — inconclusive"
   ok "rate limiting not disproven (the burst was too slow to test it here)"
+elif [ "$a" -gt 0 ] && [ "$b" = "1" ]; then
+  ok "60 requests from one client in ${ms} ms: $a refused with 429"
+  ok "over TCP, naming another client in Cf-Connecting-IP still gets 429"
 else
-  bad "no 429 in a 300-request burst finished in ${burst_secs}s ($codes) — the rate limit is not in force"
+  bad "TCP burst: $a of 60 refused, then a header-named request got 429 x$b (want >0, then 1): $r"
 fi
 
 echo
-echo "── behind a Cloudflare tunnel, each client has its own bucket ──"
-# cloudflared reaches the front from loopback, so without client_ip_headers the
-# whole internet is 127.0.0.1 and shares one bucket. With loopback's bucket
-# empty, a request naming another client in Cf-Connecting-IP must still be
-# served, and that client must be throttled in turn: the header picks the
-# bucket, it does not switch the limit off. Self-contained: it waits out the
-# window the section above used and empties loopback's bucket itself.
-sleep 11
-t0=$SECONDS
-codes1="$(curl -sS -o /dev/null -m 30 -w '%{http_code}\n' "$F/blocks/tip/height?tunnel=[1-300]" \
-  2>/dev/null | sort | uniq -c | tr '\n' ' ')"
-same="$(curl -sS -o /dev/null -m 5 -w '%{http_code}' "$F/blocks/tip/height?same=1")"
-other="$(curl -sS -o /dev/null -m 5 -w '%{http_code}' -H 'Cf-Connecting-IP: 198.51.100.7' "$F/blocks/tip/height?other=1")"
-t1=$((SECONDS - t0))
-if [ "$t1" -ge 8 ]; then
-  # The window is 10 s: by now the oldest events may have expired and
-  # loopback's bucket admit again, which would read as a failure.
-  info "loopback's burst took ${t1}s ($codes1), too close to the 10s window — inconclusive"
+echo "── on the tunnel's socket, the header names the client ──"
+# With one client's bucket empty, a request naming another client is served:
+# the header picks the bucket. And the first client really is limited.
+sleep 2
+r="$(burst '[["unix",60,"fixed:198.51.100.7"],["unix",1,"fixed:198.51.100.8"]]')"
+ms="$(field "$r" ms)"; a="$(field "$r" 0 429)"; b="$(field "$r" 1 429)"
+if [ "$ms" = "?" ]; then
+  bad "the socket burst client failed: $r"
+elif [ "$ms" -ge 900 ]; then
+  info "the burst took ${ms} ms, too close to the 1 s window ($r) — inconclusive"
   ok "per-client buckets not disproven (the burst was too slow to test it here)"
-elif [ "$same" = "429" ] && [ "$other" != "429" ]; then
-  # The stub answers this path 404; what matters is that it is not a 429.
-  ok "with loopback's bucket empty (429), a request from Cf-Connecting-IP 198.51.100.7 is served ($other)"
+elif [ "$a" -gt 0 ] && [ "$b" = "0" ]; then
+  ok "198.51.100.7 is throttled ($a of 60 refused) and 198.51.100.8 is still served"
 else
-  bad "loopback answered $same, Cf-Connecting-IP 198.51.100.7 answered $other after $codes1 (want 429, then anything but 429)"
+  bad "socket burst: $a of 60 refused for .7, then .8 got 429 x$b (want >0, then 0): $r"
 fi
-t0=$SECONDS
-codes2="$(curl -sS -o /dev/null -m 30 -w '%{http_code}\n' -H 'Cf-Connecting-IP: 198.51.100.7' \
-  "$F/blocks/tip/height?burst2=[1-300]" 2>/dev/null | sort | uniq -c | tr '\n' ' ')"
-t2=$((SECONDS - t0))
-if printf '%s' "$codes2" | grep -q '429'; then
-  ok "and that client is throttled in its own turn ($codes2)"
-elif [ "$t2" -ge 10 ]; then
-  info "its burst took ${t2}s, longer than the 10s window ($codes2) — inconclusive"
-  ok "the header does not switch the limit off (not disproven)"
+
+echo
+echo "── and the whole front has a total, however many clients ask ──"
+# 120 requests, each from a different client, so no client is near its own
+# limit: only the total ($MAX_RPS a second here) can refuse any of them.
+sleep 2
+r="$(burst '[["unix",120,"distinct"]]')"
+ms="$(field "$r" ms)"; a="$(field "$r" 0 429)"
+if [ "$ms" = "?" ]; then
+  bad "the distinct-client burst failed: $r"
+elif [ "$ms" -ge 1000 ]; then
+  info "the burst took ${ms} ms, slower than the 1 s window ($r) — inconclusive"
+  ok "the total cap not disproven (the burst was too slow to test it here)"
+elif [ "$a" -gt 0 ]; then
+  ok "120 requests from 120 clients in ${ms} ms: $a refused by the total of $MAX_RPS/s"
 else
-  bad "a 300-request burst from Cf-Connecting-IP 198.51.100.7 in ${t2}s was never throttled ($codes2)"
+  bad "120 requests from 120 clients in ${ms} ms, none refused: there is no total cap ($r)"
 fi
 
 echo
