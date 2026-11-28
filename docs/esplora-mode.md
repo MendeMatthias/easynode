@@ -182,8 +182,18 @@ it spends; asking `getmempoolentry` about the funding transaction instead, as
 "not confirmed" (`/status` 404 or `{"confirmed":false}`, `/merkle-proof`
 404), are answered only by a node that is not in IBD, not behind its own best
 header or the network height, whose newest block is under 30 minutes old by
-its timestamp (and its median time under an hour), and that has at least one
-outbound peer. Otherwise they are 503. The 30 minutes are measured: over the
+its timestamp (and its median time under an hour), and whose OUTBOUND peers
+agree it is at the tip (`getpeerinfo`): at least one has shown headers up to
+its tip, and none more than one block past it. Otherwise they are 503.
+
+The peer test exists because of what witness-1 did on 2026-11-28: its node sat
+8 to 12 blocks behind with `headers == blocks` and `is_stale` false, and it
+answered `{"spent":false}` for an output api.btxscan.io already saw spent in
+its mempool. A node cannot see its own lag in its own counters; its peers'
+`synced_headers` showed it (291,392 against its 291,390, measured an hour
+later). Only headers the node itself accepted count, so a peer cannot claim a
+height it has not shown; `startingheight`, which a peer merely states, and
+inbound peers are not read. The 30 minutes are measured: over the
 2,000 mainnet blocks to 291,372 the longest gap was 1,165 s and the 99.9th
 percentile 897 s. A node that loses every peer keeps `headers == blocks`; with
 only the app's two-hour UI threshold, a node cut off as the signer was by its
@@ -197,6 +207,8 @@ minutes.
 | unknown txid, `/status` | `200 {"confirmed":false}` | `404 {"error":"not found"}` | `404 Transaction not found` |
 | output it cannot place, `/outspend` | `200 {"spent":false}` | — | `404 Output not known to this witness` |
 | uppercase txid or hash | accepted | — | 404: one id, one spelling |
+| vout past the last output, tx outside the window (mempool included) | `200 {"spent":false}` | 404 | `404 Output not known to this witness` |
+| `HEAD`, `POST`, `/blocks/tip/hash`, other electrs routes | served | — | 404 |
 | index building, or a reorg in flight | — | `503` while it re-checks | `503` |
 
 A pruned witness cannot tell "never existed" from "confirmed below my window",
@@ -214,7 +226,9 @@ segment, GET only.
   chain. A request takes its slot only once its request line has arrived: a
   connection that sends nothing holds one of 256 connection places, never a
   node slot (0.9.2's first build took the slot at accept, so eight idle
-  sockets stopped everything for ten seconds at a time).
+  sockets stopped everything for ten seconds at a time). The slot is given
+  back before the answer is written, and the write has its own ten-second
+  deadline, so a client that never reads holds neither.
 - **A slow node keeps its slots, on purpose.** A request holds its slot until
   the node answers it (the RPC client allows 60 s per call, and an outspend
   makes up to five). An answer deadline

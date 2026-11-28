@@ -250,16 +250,28 @@ WSL's mirrored networking, every Windows process on the machine could name a
 fresh client per request and have no limit at all. The app's own front never
 listens on a socket, so for it a header changes nothing.
 
-**Two limits, in this order.** Per client, 20 requests in any 1 s; then the
-whole front, `BTX_ESPLORA_MAX_RPS` (default 200) in any 1 s, which is what
-bounds the work behind it (a witness answer costs its node up to five RPCs).
-Per client first, so one client cannot spend the total for everyone else. The
-plugin keeps 24 bytes per allowed event per key until a sweep (every 2 s here)
-finds the key idle, so a client that changes address on every request (an
-IPv6 /64) costs about 0.5 KB for about 3 s, not the 5 KB for over a minute the
-previous 200-per-10 s limit with default sweeps did. A Cloudflare rate-limiting
-rule at the edge covers a client that rotates addresses, if that is ever
-abused. `test-front.sh` checks all of it: a header over TCP changes nothing, a
+**Two limits, in this order.** Per client, `BTX_ESPLORA_CLIENT_EVENTS` in any
+`BTX_ESPLORA_CLIENT_WINDOW` (default 100 in 5 s, a wallet's whole burst when it
+scans addresses); then the whole front, `BTX_ESPLORA_MAX_RPS` (default 200) in
+any 1 s, which is what bounds the work behind it (a witness answer costs its
+node up to five RPCs). Per client first, so one client cannot spend the total
+for everyone else. The plugin keeps 24 bytes per allowed event per key until a
+sweep (every 2 s here) finds the key idle, so a client that changes address on
+every request (an IPv6 /64) costs about 2.4 KB for about 7 s, not the 5 KB for
+over a minute the previous 200-per-10 s limit with default sweeps did. Such a
+client also gets past the per-client limit and can spend the total for
+everyone, a global 429; a Cloudflare rate-limiting rule at the edge (per /64)
+is the answer to both, if that is ever abused. A witness behind the front
+accepts no POST: set `BTX_ESPLORA_CORS_METHODS="GET, OPTIONS"` there.
+
+**Updating a deployment behind a tunnel.** The unit `install-systemd.sh` writes
+reads this directory's `Caddyfile.template`, so a `git pull` changes the front
+at its next restart. From 0.9.2 a front left on TCP behind a tunnel keys every
+visitor on the tunnel's address, one client limit for the whole internet. Move
+it to the socket in the same step: create the socket's directory, set
+`BTX_ESPLORA_BIND` in the unit, point the tunnel's ingress at the socket,
+restart both. `trusted_proxies_unix` needs a current Caddy (`build-caddy.sh`
+builds the latest); an old one refuses the whole file. `test-front.sh` checks all of it: a header over TCP changes nothing, a
 header on the socket picks the bucket, the total refuses a burst from many
 clients, and the socket is mode 600.
 

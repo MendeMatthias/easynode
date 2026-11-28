@@ -101,6 +101,16 @@ pub const CENSUS_MAX_AGE_SECS: u64 = 30 * 60;
 /// same figure the original guardian used: a few blocks is normal spread, the
 /// incidents were hundreds.
 pub const STALE_TOLERANCE: u64 = 3;
+
+/// Independent tips a `fresh` verdict must agree with (`cross_check`).
+///
+/// The census is measured from nodes' own headers, and it can lag the network
+/// itself: on 2026-11-28 it stood ~19 blocks behind, the guardian said fresh
+/// for witness-1 while it was 9-10 behind (local 291363, census 291353), and an
+/// outspend served under that header was wrong. An explorer's height is not a
+/// fact about the chain (an explorer can follow another branch), so these
+/// never make anything `stale`; disagreement only withholds `fresh`.
+pub const REFERENCE_TIPS: &[&str] = &["https://api.btxscan.io", "https://esplora.btxbyronbay.com"];
 /// How often the app re-judges while the front is up.
 pub const TICK_SECS: u64 = 30;
 /// How far below the heaviest tip a competing chain must fork before holding
@@ -748,6 +758,41 @@ pub async fn served_hash_at(client: &reqwest::Client, base: &str, height: u64) -
     (t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())).then_some(t)
 }
 
+/// A `fresh` verdict stands only when at least one independent tip was read
+/// and none is more than `STALE_TOLERANCE` above the served tip; otherwise it
+/// becomes `unverified`. Every other verdict passes through unchanged. Pure:
+/// `references` holds what each of `REFERENCE_TIPS` answered.
+pub fn cross_check(v: Verdict, references: &[Option<u64>]) -> Verdict {
+    if v.freshness != Freshness::Fresh {
+        return v;
+    }
+    let Some(served) = v.served_tip else {
+        return v;
+    };
+    let Some(best) = references.iter().flatten().copied().max() else {
+        return Verdict {
+            freshness: Freshness::Unverified,
+            reason: format!(
+                "{}; but no independent tip could be read to confirm it",
+                v.reason
+            ),
+            ..v
+        };
+    };
+    if best > served.saturating_add(STALE_TOLERANCE) {
+        return Verdict {
+            freshness: Freshness::Unverified,
+            reason: format!(
+                "{}; but an independent tip is {best}, {} blocks above this endpoint's {served}",
+                v.reason,
+                best - served
+            ),
+            ..v
+        };
+    }
+    v
+}
+
 /// One guardian pass: read the served tip and the census, fetch the served
 /// hashes the rules may ask for, judge, write the marker. Never fails: a pass
 /// that cannot decide writes `unverified`.
@@ -799,7 +844,14 @@ pub async fn tick(
             }
         }
     }
-    let verdict = judge(served, &|h| hashes.get(&h).cloned(), census.as_ref(), now);
+    let mut verdict = judge(served, &|h| hashes.get(&h).cloned(), census.as_ref(), now);
+    if verdict.freshness == Freshness::Fresh {
+        let mut references = Vec::with_capacity(REFERENCE_TIPS.len());
+        for base in REFERENCE_TIPS {
+            references.push(served_tip(client, base).await);
+        }
+        verdict = cross_check(verdict, &references);
+    }
     if let Err(e) = write_marker(run_dir, verdict.freshness) {
         eprintln!(
             "[esplora] could not write the {} marker in {}: {e}",
@@ -1440,6 +1492,40 @@ mod tests {
         assert!(
             t[last_handle..].contains(r#"X-Btx-Freshness "unverified""#),
             "the default branch must answer unverified"
+        );
+    }
+    /// I2b: a census that lags the network must not be enough for `fresh`.
+    #[test]
+    fn fresh_needs_an_independent_tip_that_agrees() {
+        let fresh = Verdict {
+            freshness: Freshness::Fresh,
+            reason: "a settled block matches".into(),
+            served_tip: Some(291_363),
+            census_tip: Some(291_353),
+        };
+        // The 2026-11-28 case: the network was at ~291,373.
+        let v = cross_check(fresh.clone(), &[Some(291_373), None]);
+        assert_eq!(v.freshness, Freshness::Unverified, "{v:?}");
+        assert!(v.reason.contains("291373"), "{v:?}");
+        // Within tolerance, from either reference.
+        let v = cross_check(fresh.clone(), &[None, Some(291_366)]);
+        assert_eq!(v.freshness, Freshness::Fresh, "{v:?}");
+        // No reference answered: no cross-check, no fresh.
+        let v = cross_check(fresh.clone(), &[None, None]);
+        assert_eq!(v.freshness, Freshness::Unverified, "{v:?}");
+        // Never a source of stale, and other verdicts pass through.
+        let stale = Verdict {
+            freshness: Freshness::Stale,
+            ..fresh.clone()
+        };
+        assert_eq!(cross_check(stale.clone(), &[Some(1)]), stale);
+        let unverified = Verdict {
+            freshness: Freshness::Unverified,
+            ..fresh
+        };
+        assert_eq!(
+            cross_check(unverified.clone(), &[Some(999_999)]),
+            unverified
         );
     }
 }

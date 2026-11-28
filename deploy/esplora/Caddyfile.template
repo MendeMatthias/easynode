@@ -28,6 +28,11 @@
 #                        CLIENT IS" below for why a tunnel wants a socket.
 #     BTX_ESPLORA_MAX_RPS   requests per second the whole front admits, all
 #                        clients together. Default 200.
+#     BTX_ESPLORA_CLIENT_EVENTS / BTX_ESPLORA_CLIENT_WINDOW   what one client
+#                        may send: default 100 requests in any 5s.
+#     BTX_ESPLORA_CORS_METHODS   what the CORS headers advertise. Default
+#                        "GET, POST, OPTIONS" (electrs accepts POST /tx); a
+#                        witness accepts no POST and sets "GET, OPTIONS".
 #
 #     BTX_ESPLORA_HOST=esplora-1.example.com caddy run --config Caddyfile.template --adapter caddyfile
 #
@@ -116,12 +121,12 @@
 	@options method OPTIONS
 	handle @options {
 		header Access-Control-Allow-Origin "*"
-		header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+		header Access-Control-Allow-Methods "{$BTX_ESPLORA_CORS_METHODS:GET, POST, OPTIONS}"
 		header Access-Control-Allow-Headers "Content-Type"
 		respond 204
 	}
 	header Access-Control-Allow-Origin "*"
-	header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+	header Access-Control-Allow-Methods "{$BTX_ESPLORA_CORS_METHODS:GET, POST, OPTIONS}"
 	header -Server
 	header X-Content-Type-Options "nosniff"
 
@@ -138,6 +143,12 @@
 	#
 	# btxd's own REST interface returns the complete serialization, so exactly
 	# that one read-only path is exposed and nothing else.
+	#
+	# ⚠ It needs btxd started with -rest=1, and nothing in this repository
+	# starts btxd that way (the app does not, the witness deployments do not).
+	# Without it btxd answers this path 404 with an empty body, and so does
+	# this front: harmless, but not a service. An operator who wants it adds
+	# -rest=1 to btxd.
 	#
 	# SECURITY: btxd serves REST on the SAME port as JSON-RPC (19334). Only GET
 	# requests whose path starts with /rest/block/ are forwarded. RPC is POST to
@@ -172,21 +183,26 @@
 	# Behind a tunnel a key is a client address, and an IPv6 client can change
 	# address within its /64 on every request: at 200 events and one-minute
 	# sweeps that was ~5 KB per request kept for over a minute, hundreds of MB
-	# to GBs on the machine that also runs the node. 20 events over 1 s (the
-	# same 20 a second on average, without the 200-request burst) with a 2 s
-	# sweep is ~0.5 KB kept for at most ~3 s: a ceiling of about 1.5 KB times
-	# the requests per second that reach this front, whoever sends them.
+	# to GBs on the machine that also runs the node. The default here, 100
+	# events over 5 s with a 2 s sweep, is ~2.4 KB kept for at most ~7 s: a
+	# ceiling of about 17 KB times the requests per second that reach this
+	# front, whoever sends them. 100 is still a wallet's whole burst when it
+	# scans addresses (tens of requests in under a second), which 20 a second
+	# was not.
 	#
 	# ORDER. Two `rate_limit` blocks run in the order written. Per client
 	# first, so one client cannot spend the total for everyone else; then the
 	# total, which is what bounds the work behind this front: a btx-witness
 	# answer costs the node up to five RPCs, and nothing else here caps how
-	# many clients ask at once.
+	# many clients ask at once. The total is also a lever: a client that rotates
+	# addresses (an IPv6 /64) gets past the per-client limit and can spend it
+	# for everyone, a global 429. A Cloudflare rate-limiting rule at the edge
+	# (per /64) is the answer to that, if it is ever abused.
 	rate_limit {
 		zone perip {
 			key {client_ip}
-			events 20
-			window 1s
+			events {$BTX_ESPLORA_CLIENT_EVENTS:100}
+			window {$BTX_ESPLORA_CLIENT_WINDOW:5s}
 		}
 		sweep_interval 2s
 	}

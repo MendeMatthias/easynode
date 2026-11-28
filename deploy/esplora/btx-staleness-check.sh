@@ -107,6 +107,16 @@ CENSUS_MAX_AGE="${BTX_CENSUS_MAX_AGE:-1800}"
 TOLERANCE="${BTX_STALE_TOLERANCE:-3}"
 # Same figure as esplora_freshness.rs::RACE_DEPTH.
 RACE_DEPTH="${BTX_RACE_DEPTH:-6}"
+# Independent tips a `fresh` must agree with (esplora_freshness.rs::
+# REFERENCE_TIPS), space-separated Esplora bases. The census is measured from
+# nodes' own headers and can itself lag: on 2026-11-28 it stood ~19 blocks
+# behind, this guardian said fresh with witness-1 9-10 behind the network
+# (state=fresh why=settled-block-matches local=291363 census=291353), and an
+# outspend answered under that header was wrong. So `fresh` now also needs one
+# of these to answer, and none to be more than TOLERANCE above the local tip.
+# Not a source of `stale`: an explorer's height is not a fact about the chain
+# (see THE BUG THIS REPLACES), so disagreement only withholds `fresh`.
+TIP_REFS="${BTX_TIP_REFS:-https://api.btxscan.io https://esplora.btxbyronbay.com}"
 
 set_state() {
 	# Exactly one marker at a time, so the proxy can match on presence.
@@ -118,11 +128,12 @@ set_state() {
 # The decision, in python3 because the census is JSON and jq is not a given.
 # Prints "state=<fresh|stale|unverified> ..." on one line and never fails on a
 # network error, because a failed run must still write a marker.
-line=$(python3 - "$LOCAL_BASE" "$CENSUS_URL" "$CENSUS_MAX_AGE" "$TOLERANCE" "$RACE_DEPTH" <<'PY'
+line=$(python3 - "$LOCAL_BASE" "$CENSUS_URL" "$CENSUS_MAX_AGE" "$TOLERANCE" "$RACE_DEPTH" "$TIP_REFS" <<'PY'
 import json, sys, time, urllib.request
 
 local_base, census_url = sys.argv[1], sys.argv[2]
 max_age, tol, race_depth = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+tip_refs = sys.argv[6].split()
 
 def get(url, timeout):
     try:
@@ -196,6 +207,22 @@ def out(state, **kw):
     print("state=" + state + "".join(f" {k}={v}" for k, v in kw.items()))
     sys.exit(0)
 
+def fresh(**kw):
+    # The census said fresh. An independent tip must agree (TIP_REFS above).
+    tips = [t for t in (uint(get(f"{b.rstrip('/')}/blocks/tip/height", 5)) for b in tip_refs)
+            if t is not None]
+    census_why = kw.pop("why", None)
+    if census_why:
+        kw["census_why"] = census_why
+    if not tips:
+        out("unverified", why="no-reference-tip", **kw)
+    best = max(tips)
+    if best > local + tol:
+        out("unverified", why="reference-ahead", reference=best, **kw)
+    if census_why:
+        kw = {"why": census_why, **{k: v for k, v in kw.items() if k != "census_why"}}
+    out("fresh", reference=best, **kw)
+
 local = uint(get(f"{local_base}/blocks/tip/height", 5))
 if local is None:
     out("unverified", why="local-down")
@@ -236,7 +263,7 @@ if heaviest.get("settled"):
             lag = hh - local
             if lag > tol:
                 out("stale", why="behind-on-heaviest-chain", proven_at=at, local=local, census=hh, lag=lag)
-            out("fresh", why="settled-block-matches", proven_at=at, local=local, census=hh,
+            fresh(why="settled-block-matches", proven_at=at, local=local, census=hh,
                 chain=heaviest.get("id"))
         which = "none"
         for other in chains:
@@ -265,7 +292,7 @@ for other in chains:
 if local >= hh:
     match = holds_tip(heaviest)
     if match is True:
-        out("fresh", local=local, census=hh, chain=heaviest.get("id"))
+        fresh(local=local, census=hh, chain=heaviest.get("id"))
     if match is False:
         # NOT an accusation: no deep branch was found, so this is a race the
         # census caught mid-flight. It clears on the next cycle if so.

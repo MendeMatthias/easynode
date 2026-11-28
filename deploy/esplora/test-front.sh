@@ -59,7 +59,8 @@ mkdir -p "$RUN"
 # tunnel does: requests on the socket may name their client, TCP ones never.
 SOCK="$WORK/front.sock"
 BIND_LINE="bind 127.0.0.1 unix/$SOCK|0600"
-# A small total, so the test can exceed it without being a load test.
+# A small total, and a client limit of 20 a second (the default is 100 per
+# 5 s), so the test can exceed both without being a load test.
 MAX_RPS=50
 pids=()
 cleanup() {
@@ -157,7 +158,7 @@ else
 fi
 if BTX_ESPLORA_HOST="http://127.0.0.1:$FRONT_PORT" BTX_ESPLORA_RUN="$RUN" \
      BTX_ESPLORA_ELECTRS="127.0.0.1:$ELECTRS_PORT" BTX_ESPLORA_BTXD_RPC="127.0.0.1:$BTXD_PORT" \
-     BTX_ESPLORA_BIND="$BIND_LINE" BTX_ESPLORA_MAX_RPS="$MAX_RPS" \
+     BTX_ESPLORA_BIND="$BIND_LINE" BTX_ESPLORA_MAX_RPS="$MAX_RPS" BTX_ESPLORA_CLIENT_EVENTS=20 BTX_ESPLORA_CLIENT_WINDOW=1s \
      "$CADDY" validate --config "$TEMPLATE" --adapter caddyfile >"$WORK/validate.log" 2>&1; then
   ok "and as a tunnel's front runs it, bound to a unix socket as well"
 else
@@ -168,7 +169,7 @@ fi
 
 BTX_ESPLORA_HOST="http://127.0.0.1:$FRONT_PORT" BTX_ESPLORA_RUN="$RUN" \
   BTX_ESPLORA_ELECTRS="127.0.0.1:$ELECTRS_PORT" BTX_ESPLORA_BTXD_RPC="127.0.0.1:$BTXD_PORT" \
-  BTX_ESPLORA_BIND="$BIND_LINE" BTX_ESPLORA_MAX_RPS="$MAX_RPS" \
+  BTX_ESPLORA_BIND="$BIND_LINE" BTX_ESPLORA_MAX_RPS="$MAX_RPS" BTX_ESPLORA_CLIENT_EVENTS=20 BTX_ESPLORA_CLIENT_WINDOW=1s \
   "$CADDY" run --config "$TEMPLATE" --adapter caddyfile >"$WORK/caddy.log" 2>&1 & pids+=($!)
 
 up=0
@@ -314,7 +315,6 @@ if [ "$ms" = "?" ]; then
   bad "the burst client failed: $r"
 elif [ "$ms" -ge 900 ]; then
   info "the burst took ${ms} ms, too close to the 1 s window ($r) — inconclusive"
-  ok "rate limiting not disproven (the burst was too slow to test it here)"
 elif [ "$a" -gt 0 ] && [ "$b" = "1" ]; then
   ok "60 requests from one client in ${ms} ms: $a refused with 429"
   ok "over TCP, naming another client in Cf-Connecting-IP still gets 429"
@@ -333,7 +333,6 @@ if [ "$ms" = "?" ]; then
   bad "the socket burst client failed: $r"
 elif [ "$ms" -ge 900 ]; then
   info "the burst took ${ms} ms, too close to the 1 s window ($r) — inconclusive"
-  ok "per-client buckets not disproven (the burst was too slow to test it here)"
 elif [ "$a" -gt 0 ] && [ "$b" = "0" ]; then
   ok "198.51.100.7 is throttled ($a of 60 refused) and 198.51.100.8 is still served"
 else
@@ -351,11 +350,12 @@ if [ "$ms" = "?" ]; then
   bad "the distinct-client burst failed: $r"
 elif [ "$ms" -ge 1000 ]; then
   info "the burst took ${ms} ms, slower than the 1 s window ($r) — inconclusive"
-  ok "the total cap not disproven (the burst was too slow to test it here)"
-elif [ "$a" -gt 0 ]; then
-  ok "120 requests from 120 clients in ${ms} ms: $a refused by the total of $MAX_RPS/s"
+elif [ "$a" -ge $((120 - MAX_RPS - 3)) ] && [ "$a" -le $((120 - MAX_RPS + 3)) ]; then
+  # Exactly the total's worth admitted. If the socket stopped naming clients,
+  # every request would share one client bucket and ~100 would be refused.
+  ok "120 requests from 120 clients in ${ms} ms: $a refused, the total of $MAX_RPS/s admitted"
 else
-  bad "120 requests from 120 clients in ${ms} ms, none refused: there is no total cap ($r)"
+  bad "120 requests from 120 clients in ${ms} ms: $a refused, expected about $((120 - MAX_RPS)) ($r)"
 fi
 
 echo

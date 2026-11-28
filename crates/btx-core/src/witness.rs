@@ -195,6 +195,11 @@ const MAX_HEAD: usize = 8 * 1024;
 /// client that sends one byte every nine seconds must be cut off, not renewed.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long writing a response may take, draining included. The largest
+/// answer (a post-quantum transaction's hex) is tens of kilobytes: seconds on
+/// the slowest real link, never ten.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How many requests may be in flight at once.
 ///
 /// This bound protects the NODE, not this server. Each request in flight is at
@@ -710,11 +715,12 @@ pub async fn answer_merkle_proof(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id) ->
 /// "Unspent" is said only when it is complete up to the node's tip, which is
 /// one of two cases:
 ///
-/// 1. the transaction that created the output is in the index's window or in
-///    the mempool, the index is at the node's tip, and neither the index nor
-///    the mempool holds a spend. The window is contiguous to the tip, so every
-///    block that could hold a spend was read;
-/// 2. the node's UTXO set holds the output (`gettxout` with the mempool).
+/// 1. the transaction that created the output is in the index's window, the
+///    index is at the node's tip, and neither the index nor the mempool holds
+///    a spend. The window is contiguous to the tip, so every block that could
+///    hold a spend was read;
+/// 2. the node's view of unspent outputs holds it: `gettxout` with the
+///    mempool, which covers an output of a mempool transaction too.
 ///
 /// Anything else is 404: an output created below the window that is no longer
 /// in the UTXO set was spent somewhere this witness cannot see, and saying
@@ -723,7 +729,10 @@ pub async fn answer_merkle_proof(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id) ->
 /// spend that leaves the mempool for a block in between is still seen.
 ///
 /// electrs answers `{"spent":false}` for an output index past the end of a
-/// transaction it knows; so does this (case 1), byte for byte.
+/// transaction it knows; so does this for a transaction in the window (case
+/// 1). Past the end of a transaction outside it, mempool included, `gettxout`
+/// has nothing and the answer is 404: an abstention where electrs says
+/// unspent.
 pub async fn answer_outspend(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id, vout: u32) -> Reply {
     let confirmed = {
         let s = index.state.read().await;
@@ -820,7 +829,7 @@ pub async fn answer_outspend(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id, vout: 
     match node_is_caught_up(rpc).await {
         Ok(true) => reply(200, JSON, UNSPENT_JSON),
         Ok(false) => reply(503, TEXT, NODE_BEHIND),
-        Err(e) => node_failed("getblockchaininfo", &e),
+        Err(e) => node_failed("the freshness check", &e),
     }
 }
 
@@ -865,9 +874,21 @@ pub const SWAP_MEDIAN_MAX_AGE_SECS: i64 = 60 * 60;
 ///   no older than `SWAP_MEDIAN_MAX_AGE_SECS`. Both must be REPORTED: a node
 ///   that leaves them out is behind as far as this is concerned, unlike the
 ///   app's UI test, which reads a missing time as unknown;
-/// - at least one outbound peer (`connections_out`, or `connections` on a
-///   node that does not split them). A node with no peers has nobody to hear
-///   a new block from, whatever its tip says.
+/// - what its OUTBOUND peers have shown it (`getpeerinfo`): at least one
+///   whose headers reach this node's tip, and none whose headers reach more
+///   than one block past it.
+///
+/// The last is the one that catches a node that cannot see its own lag. On
+/// 2026-11-28 the 3060 signer sat 8 to 12 blocks behind with `headers ==
+/// blocks` and `is_stale` false, and witness-1 answered `{"spent":false}` for
+/// an output btxscan already saw spent in its mempool. At the same time its
+/// peers' `synced_headers` stood above its tip. `synced_headers` counts only
+/// headers the node itself accepted from that peer, so a peer cannot claim a
+/// height it has not shown; `startingheight`, the height a peer merely states
+/// when it connects, is deliberately not read, since one confused outbound
+/// peer would then hold every answer at 503. Inbound peers are not read at
+/// all: anyone can connect and say anything. One block of slack is a block
+/// whose header arrived before its body, the normal order.
 ///
 /// It still cannot see a branch the node holds only as headers it has not
 /// accepted; nothing a node reports about itself can. That is why "unspent"
@@ -893,13 +914,31 @@ async fn node_is_caught_up(rpc: &dyn Rpc) -> Result<bool, AppError> {
     {
         return Ok(false);
     }
-    let net = rpc.call("getnetworkinfo", json!([])).await?;
-    let peers = net
-        .get("connections_out")
-        .or_else(|| net.get("connections"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Ok(peers > 0)
+    Ok(peers_agree(
+        &rpc.call("getpeerinfo", json!([])).await?,
+        info.blocks,
+    ))
+}
+
+/// See `node_is_caught_up`: some outbound peer has shown headers up to this
+/// node's tip, and none more than one block past it.
+fn peers_agree(peers: &Value, blocks: u64) -> bool {
+    let blocks = i64::try_from(blocks).unwrap_or(i64::MAX);
+    let mut confirming = false;
+    for p in peers.as_array().into_iter().flatten() {
+        if p.get("inbound").and_then(Value::as_bool) != Some(false) {
+            continue;
+        }
+        let synced = p
+            .get("synced_headers")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1);
+        if synced > blocks.saturating_add(1) {
+            return false;
+        }
+        confirming |= synced >= blocks;
+    }
+    confirming
 }
 
 /// A "not found" or "unconfirmed" is only said by a node that is caught up:
@@ -909,7 +948,7 @@ async fn miss_if_caught_up(rpc: &dyn Rpc, miss: Reply) -> Reply {
     match node_is_caught_up(rpc).await {
         Ok(true) => miss,
         Ok(false) => reply(503, TEXT, NODE_BEHIND_MISS),
-        Err(e) => node_failed("getblockchaininfo", &e),
+        Err(e) => node_failed("the freshness check", &e),
     }
 }
 
@@ -1063,7 +1102,7 @@ async fn serve_one(
     };
     // A node slot only now, for a request that names a route: see
     // MAX_CONNECTIONS. Held until the answer is written.
-    let _slot = match &parsed {
+    let slot = match &parsed {
         Ok(Some(_)) => match requests.acquire_owned().await {
             Ok(p) => Some(p),
             Err(_) => return,
@@ -1104,11 +1143,19 @@ async fn serve_one(
             None => (404, "not found".to_string()),
         },
     };
-    let _ = stream
-        .write_all(&http_response_typed(status, content_type, &body))
-        .await;
-    let _ = stream.flush().await;
-    finish(&mut stream).await;
+    // The node's work is done: free its slot BEFORE writing. A client that
+    // never reads (a tiny receive window on a large /hex) would otherwise hold
+    // the slot for as long as it liked, and seven such clients every route.
+    drop(slot);
+    // And the write has a deadline of its own, so the same client cannot hold
+    // one of MAX_CONNECTIONS indefinitely either.
+    let response = http_response_typed(status, content_type, &body);
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
+        let _ = stream.write_all(&response).await;
+        let _ = stream.flush().await;
+        finish(&mut stream).await;
+    })
+    .await;
 }
 
 /// A running witness server. `stop()` ends it, and so does dropping it.
@@ -1875,6 +1922,12 @@ mod tests {
         tip_age: i64,
         /// Outbound peers.
         outbound: u64,
+        /// How far past the tip the outbound peers' headers reach (`synced_headers`).
+        peers_ahead: i64,
+        /// Outbound peers that have shown no headers at all (`synced_headers` -1).
+        peers_blind: bool,
+        /// An inbound peer claiming headers far past the tip.
+        inbound_liar: bool,
         /// Headers the node has beyond its tip.
         headers_ahead: u64,
         /// A snapshot base the node has not validated yet: blocks at or
@@ -1967,10 +2020,25 @@ mod tests {
                         "mediantime": now - st.tip_age - 540,
                     }))
                 }
-                "getnetworkinfo" => Ok(json!({
-                    "connections": st.outbound, "connections_in": 0,
-                    "connections_out": st.outbound,
-                })),
+                "getpeerinfo" => {
+                    let tip = st.tip() as i64;
+                    let synced = if st.peers_blind {
+                        -1
+                    } else {
+                        tip + st.peers_ahead
+                    };
+                    let mut peers: Vec<Value> = (0..st.outbound)
+                        .map(|i| {
+                            json!({"id": i, "inbound": false, "synced_headers": synced,
+                                        "startingheight": 1})
+                        })
+                        .collect();
+                    if st.inbound_liar {
+                        peers.push(json!({"id": 99, "inbound": true,
+                                          "synced_headers": tip + 50, "startingheight": tip + 50}));
+                    }
+                    Ok(json!(peers))
+                }
                 "getchainstates" => Ok(match st.snapshot_base {
                     None => json!({"chainstates": [{"blocks": st.tip(), "validated": true}]}),
                     Some(b) => json!({"chainstates": [
@@ -2082,7 +2150,8 @@ mod tests {
                 "gettxout" => {
                     // With include_mempool, as the witness asks: an output a
                     // mempool transaction created counts, one it spends does
-                    // not. A mempool transaction here has every vout.
+                    // not. A mempool transaction here has `n_out` outputs
+                    // (two when the test does not say).
                     assert_eq!(p[2], json!(true), "gettxout must include the mempool");
                     let key = (s(0), p[1].as_u64().unwrap());
                     let spent_in_mempool = st.mempool.values().any(|tx| {
@@ -2093,7 +2162,10 @@ mod tests {
                     });
                     Ok(
                         if !spent_in_mempool
-                            && (st.utxos.contains(&key) || st.mempool.contains_key(&key.0))
+                            && (st.utxos.contains(&key)
+                                || st.mempool.get(&key.0).is_some_and(|tx| {
+                                    key.1 < tx.get("n_out").and_then(Value::as_u64).unwrap_or(2)
+                                }))
                         {
                             json!({"value": 1.0})
                         } else {
@@ -2220,7 +2292,7 @@ mod tests {
         // Funding still in the mempool, spend not: unspent.
         node.with(|st| {
             st.mempool
-                .insert(below.into(), json!({"hex": "00", "vin": []}))
+                .insert(below.into(), json!({"hex": "00", "vin": [], "n_out": 10}))
         });
         let r = fetch(s.addr, &format!("/tx/{below}/outspend/5")).await;
         assert_eq!(r, (200, JSON.into(), UNSPENT_JSON.into()));
@@ -2324,6 +2396,22 @@ mod tests {
         stopped(&s, "no outbound peer").await;
         node.with(|st| st.outbound = 1);
         healthy(&s).await;
+        // Outbound peers that have shown no headers: nobody confirms the tip.
+        node.with(|st| st.peers_blind = true);
+        stopped(&s, "peers that show nothing").await;
+        node.with(|st| st.peers_blind = false);
+        // The C1 case: headers == blocks and every other signal fine, but the
+        // outbound peers have shown headers two blocks past the tip.
+        node.with(|st| st.peers_ahead = 2);
+        stopped(&s, "peers two blocks ahead").await;
+        // One block ahead is a header that arrived before its body.
+        node.with(|st| st.peers_ahead = 1);
+        healthy(&s).await;
+        node.with(|st| st.peers_ahead = 0);
+        // An inbound peer's claim counts for nothing.
+        node.with(|st| st.inbound_liar = true);
+        healthy(&s).await;
+        node.with(|st| st.inbound_liar = false);
         // Headers more than two above the tip: the network is ahead.
         node.with(|st| st.headers_ahead = 3);
         stopped(&s, "headers three ahead").await;
@@ -2363,9 +2451,13 @@ mod tests {
             r.2,
             format!(r#"{{"spent":true,"txid":"{child}","vin":0,"status":{{"confirmed":false}}}}"#)
         );
-        // An output of a mempool transaction that nothing spends is unspent.
+        // An output of a mempool transaction that nothing spends is unspent;
+        // past its last output, the witness does not know (electrs says
+        // unspent there, see answer_outspend).
         let r = fetch(s.addr, &format!("/tx/{funding}/outspend/1")).await;
         assert_eq!(r, (200, JSON.into(), UNSPENT_JSON.into()));
+        let r = fetch(s.addr, &format!("/tx/{funding}/outspend/2")).await;
+        assert_eq!(r, (404, TEXT.into(), OUTPOINT_UNKNOWN.into()));
     }
 
     /// A reorg between reading a header and checking its block is active
@@ -2437,24 +2529,33 @@ mod tests {
     }
 
     /// A flood of slow requests cannot stop the index: it has a node slot of
-    /// its own. Before, the requests could hold all eight and every swap route
-    /// stayed at 503 for as long as the flood lasted.
+    /// its own. The index is built first; then every request slot is held,
+    /// two blocks arrive, and the index must follow them while the flood
+    /// lasts. With one shared bound the flood held all eight slots and every
+    /// swap route stayed at 503 for as long as it did.
     #[tokio::test]
     async fn a_flood_of_slow_requests_cannot_starve_the_index() {
         let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let later = node.with(|st| st.active.split_off(1));
         let s = WitnessServer::start_with(
-            Arc::new(SlowRequests(node)),
+            Arc::new(SlowRequests(node.clone())),
             "127.0.0.1:0",
             WitnessOptions::default(),
         )
         .await
         .unwrap();
+        wait_ready(&s, 288858).await;
         let addr = s.addr;
         let flood: Vec<_> = (0..24)
             .map(|_| {
                 tokio::spawn(async move { ask(addr, "GET /block-height/7 HTTP/1.1\r\n\r\n").await })
             })
             .collect();
+        // Long enough for the flood to take every request slot, well inside
+        // the two seconds each holds it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        node.with(|st| st.active.extend(later));
+        s.index.as_ref().unwrap().wake.notify_one();
         let started = tokio::time::Instant::now();
         loop {
             if let Some((true, st)) = s.swap_stats().await {
@@ -2463,7 +2564,7 @@ mod tests {
                 }
             }
             assert!(
-                started.elapsed() < Duration::from_millis(1500),
+                started.elapsed() < Duration::from_millis(1200),
                 "the index was starved by the flood: {:?}",
                 s.swap_stats().await
             );
