@@ -191,14 +191,13 @@ The peer test exists because of what witness-1 did on 2026-11-28: its node sat
 answered `{"spent":false}` for an output api.btxscan.io already saw spent in
 its mempool. A node cannot see its own lag in its own counters; its peers'
 `synced_headers` showed it (291,392 against its 291,390, measured an hour
-later). Only headers the node itself accepted count, so a peer cannot claim a
-height it has not shown; `startingheight`, which a peer merely states, and
-inbound peers are not read. The 30 minutes are measured: over the
-2,000 mainnet blocks to 291,372 the longest gap was 1,165 s and the 99.9th
-percentile 897 s. A node that loses every peer keeps `headers == blocks`; with
-only the app's two-hour UI threshold, a node cut off as the signer was by its
-Wi-Fi outage of 2026-11-04 would have kept saying "unspent" for about 110
-minutes.
+later). `synced_headers` is the node's idea of each peer's best block, and in
+BTX that is seeded not only from headers the node accepted but also from the
+signed frontier, from header towers a peer announces and from lost-twin
+claims. Each of those can only push toward 503, the safe direction, but at a
+price: an outbound peer on a heavier branch this node rejects holds every
+"unspent" at 503 while it stays connected. Inbound peers are not read; nor is
+`startingheight` directly.
 
 ### Where it differs from electrs, deliberately
 
@@ -242,10 +241,14 @@ segment, GET only.
   first scan, or the index fell behind past the prune line) starts the index
   again from the node's lowest block. It answers 503 while it rebuilds, instead
   of asking for the pruned block forever and answering 503 until a restart.
+- **Every restart of the witness costs its swap routes about fifteen
+  minutes of 503** while the index is read again (witness-1 on 2026-11-29:
+  restarted 00:22:51, ready 00:38:50; 10 to 25 minutes depending on the
+  machine's load). The hash routes answer throughout.
 - **A node started from a snapshot** that is still validating in the
   background holds no blocks at or below the snapshot's base (`Block not
   available (not fully downloaded)`). The index reads `getchainstates` and
-  starts above the base.
+  starts above the base (at the tip, if the base is the tip).
 - **The index never holds more than 1.5 million entries** (transactions plus
   spent outpoints, about 240 MiB; mainnet's 100,000-block window was 344,482).
   The window counts blocks, not what is in them; past the cap the oldest

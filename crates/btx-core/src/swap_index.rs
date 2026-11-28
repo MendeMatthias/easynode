@@ -750,7 +750,11 @@ impl SwapIndex {
             );
             lowest = lowest.max(base + 1);
         }
-        let mut height = lowest.max((tip + 1).saturating_sub(self.window as u64));
+        // Never past the tip: a snapshot whose base IS the tip would put
+        // `lowest` one above it, and btxd answers that height "out of range".
+        let mut height = lowest
+            .max((tip + 1).saturating_sub(self.window as u64))
+            .min(tip);
         let started = std::time::Instant::now();
         eprintln!(
             "[witness] swap index: reading blocks {height}..{tip} (window {}, pruned={pruned})",

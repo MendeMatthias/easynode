@@ -81,35 +81,6 @@
 	# The ordering is a total order, so `before handle` also keeps rate_limit
 	# ahead of `reverse_proxy` inside the @rawblock handler below.
 	order rate_limit before handle
-
-	# WHO THE CLIENT IS, for the rate limits below. Behind a Cloudflare tunnel
-	# every request reaches Caddy from cloudflared, so `{remote_host}` is the
-	# tunnel for the whole internet: one bucket, and a single client sending
-	# requests fast enough pushed every wallet's fork check into 429.
-	#
-	# Cloudflare names the real client in Cf-Connecting-IP (it sets the header
-	# itself and overwrites any value the caller sent), and the limits key on
-	# `{client_ip}`, which is that header ONLY for a request that arrived on a
-	# unix socket, and the connection's own address for everything else.
-	#
-	# Not loopback, which 0.9.2's first build trusted: loopback is not one
-	# program. Every local process can connect there, and so can anything that
-	# relays to it (an ssh -R, a netsh portproxy, a second tunnel, Tailscale),
-	# and under WSL's mirrored networking every Windows process on the machine.
-	# Each of them could name a fresh client per request and have no limit at
-	# all. A socket is reachable only through the filesystem, so its mode (0600:
-	# the user the front and the tunnel run as) decides who may name a client.
-	# A deployment behind a tunnel therefore binds the front to a socket
-	# (BTX_ESPLORA_BIND) and points the tunnel at it; see README.md.
-	#
-	# The app's own front never listens on a socket, so for it `{client_ip}` is
-	# always `{remote_host}` and a header changes nothing. X-Forwarded-For is
-	# never read: a caller can put anything at its front, and Cloudflare only
-	# appends. Checked by deploy/esplora/test-front.sh, both ways.
-	servers {
-		trusted_proxies_unix
-		client_ip_headers Cf-Connecting-IP
-	}
 }
 
 # Shared Esplora API config. Caddy is the SINGLE source of CORS; upstream
@@ -117,6 +88,37 @@
 # duplicate Access-Control-Allow-Origin — browsers reject duplicates outright,
 # and that broke the web wallet once already.
 (esplora_api) {
+	# WHO THE CLIENT IS, for the rate limits below: `{btx_client}`. Behind a
+	# Cloudflare tunnel every request reaches Caddy from cloudflared, so
+	# `{remote_host}` is the tunnel for the whole internet: one bucket, and a
+	# single client sending requests fast enough pushed every wallet's fork
+	# check into 429. Cloudflare names the real client in Cf-Connecting-IP (it
+	# sets the header itself and overwrites any value the caller sent).
+	#
+	# The header is read ONLY for a request that arrived on a unix socket,
+	# whose `{remote_host}` is "@"; every other request is keyed on its own
+	# address. Not loopback, which 0.9.2's first build trusted: loopback is not
+	# one program. Every local process can connect there, and so can anything
+	# that relays to it (an ssh -R, a netsh portproxy, a second tunnel,
+	# Tailscale), and under WSL's mirrored networking every Windows process on
+	# the machine. Each of them could name a fresh client per request and have
+	# no limit at all. A socket is reachable only through the filesystem, so its
+	# mode (0600: the user the front and the tunnel run as) decides who may name
+	# a client. A deployment behind a tunnel therefore binds the front to a
+	# socket (BTX_ESPLORA_BIND) and points the tunnel at it; see README.md.
+	#
+	# A `map`, not Caddy's `trusted_proxies_unix`: that option is recent, and
+	# the app runs whatever caddy it finds, so an older one would refuse the
+	# whole file and an opted-in user's front would stop starting after an
+	# update. `map` is in every Caddy 2. It also leaves `{client_ip}` and the
+	# forwarding headers sent upstream exactly as Caddy sets them. The app's
+	# own front never listens on a socket, so for it a header changes nothing.
+	# X-Forwarded-For is never read: a caller can put anything at its front,
+	# and Cloudflare only appends. Checked by deploy/esplora/test-front.sh.
+	map {remote_host} {btx_client} {
+		"@" {http.request.header.Cf-Connecting-IP}
+		default {remote_host}
+	}
 	encode gzip zstd
 	@options method OPTIONS
 	handle @options {
@@ -162,7 +164,7 @@
 	handle @rawblock {
 		rate_limit {
 			zone rawblock {
-				key {client_ip}
+				key {btx_client}
 				events 60
 				window 10s
 			}
@@ -200,7 +202,7 @@
 	# (per /64) is the answer to that, if it is ever abused.
 	rate_limit {
 		zone perip {
-			key {client_ip}
+			key {btx_client}
 			events {$BTX_ESPLORA_CLIENT_EVENTS:100}
 			window {$BTX_ESPLORA_CLIENT_WINDOW:5s}
 		}

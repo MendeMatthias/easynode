@@ -215,10 +215,14 @@ front from the tunnel, so a limit keyed on `{remote_host}` is one bucket for
 the whole internet: one client sending fast enough puts every wallet's fork
 check into 429. Cloudflare names the real client in `Cf-Connecting-IP` (it sets
 the header and overwrites any value the caller sent), and the limits key on
-`{client_ip}`, which is that header **only for a request that arrived on a
-unix socket** (`trusted_proxies_unix`) and the connection's own address for
-everything else. Bind the front to a socket the tunnel's user alone can open,
-and point the tunnel there:
+`{btx_client}`, a `map` on `{remote_host}`: that header **only for a request
+that arrived on a unix socket** (whose `{remote_host}` is `@`), and the
+connection's own address for everything else. Caddy's own `{client_ip}` is
+always the connection's address here; a log or limit added on it gets the
+tunnel's single bucket. Bind the front to a socket the tunnel's user alone can
+open, in a directory of its own (`install-systemd.sh --tunnel-socket` refuses
+/, /run, /tmp and home directories, and leaves /run/<name>/ to systemd), and
+point the tunnel there:
 
 ```ini
 # btx-esplora-front.service
@@ -272,16 +276,19 @@ everyone, a global 429; a Cloudflare rate-limiting rule at the edge (per /64)
 is the answer to both, if that is ever abused. A witness behind the front
 accepts no POST: set `BTX_ESPLORA_CORS_METHODS="GET, OPTIONS"` there.
 
-**Updating a deployment behind a tunnel.** The unit `install-systemd.sh` writes
-reads this directory's `Caddyfile.template`, so a `git pull` changes the front
-at its next restart. From 0.9.2 a front left on TCP behind a tunnel keys every
-visitor on the tunnel's address, one client limit for the whole internet. Move
-it to the socket in the same step: create the socket's directory, set
-`BTX_ESPLORA_BIND` in the unit, point the tunnel's ingress at the socket,
-restart both. `trusted_proxies_unix` needs a current Caddy (`build-caddy.sh`
-builds the latest); an old one refuses the whole file. `test-front.sh` checks all of it: a header over TCP changes nothing, a
-header on the socket picks the bucket, the total refuses a burst from many
-clients, and the socket is mode 600.
+**Updating a deployment.** `install-systemd.sh` installs a COPY of
+`Caddyfile.template` at `/etc/btx-esplora/Caddyfile` and the unit reads that
+copy, so a `git pull` changes nothing until the installer is run again and
+shows what it will write. (Until 0.9.2 the unit read the clone's file in place,
+so whatever the clone had checked out became production at the next restart.)
+Behind a tunnel, install with `--tunnel-socket <path>`: the front then listens
+only on that socket with site address `:3080`, takes no certificate, and the
+installer prints the cloudflared ingress for it. Without it the front serves
+`--host` over HTTPS on every interface, which a certificate requires (ports 80
+and 443). A front left on TCP behind a tunnel keys every visitor on the
+tunnel's address: one client limit for the whole internet. No option here needs
+a recent Caddy; `test-front.sh` and a unit test in `esplora_sidecar.rs` keep it
+that way, because the app runs whatever caddy it finds.
 
 ## Changes made during the port
 
