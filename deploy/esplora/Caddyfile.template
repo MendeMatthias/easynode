@@ -129,6 +129,11 @@
 	}
 	header Access-Control-Allow-Origin "*"
 	header Access-Control-Allow-Methods "{$BTX_ESPLORA_CORS_METHODS:GET, POST, OPTIONS}"
+	# A browser hides every response header a CORS answer does not expose. A
+	# wallet needs these two: how fresh this endpoint is, and (on a witness's
+	# swap routes) how many blocks its node trails its peers, to apply a rule
+	# stricter than the witness's own.
+	header Access-Control-Expose-Headers "X-Btx-Freshness, X-Btx-Blocks-Behind"
 	header -Server
 	header X-Content-Type-Options "nosniff"
 

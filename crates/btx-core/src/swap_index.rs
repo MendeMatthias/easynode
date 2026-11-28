@@ -610,6 +610,9 @@ pub struct SwapIndex {
     pub window: u32,
     /// See `MAX_INDEX_ENTRIES`; lower only in tests.
     pub max_entries: usize,
+    /// How many blocks the node may trail its outbound peers and still say
+    /// "unspent" or "not confirmed" (`witness::DEFAULT_MAX_BLOCKS_BEHIND`).
+    pub max_blocks_behind: u32,
     /// Woken by a request that found the index behind the node, so it need
     /// not wait for the next poll.
     pub wake: tokio::sync::Notify,
@@ -644,6 +647,7 @@ impl SwapIndex {
             state: tokio::sync::RwLock::new(IndexState::default()),
             window: window.clamp(MIN_WINDOW, MAX_WINDOW),
             max_entries: MAX_INDEX_ENTRIES,
+            max_blocks_behind: crate::witness::DEFAULT_MAX_BLOCKS_BEHIND,
             wake: tokio::sync::Notify::new(),
         }
     }

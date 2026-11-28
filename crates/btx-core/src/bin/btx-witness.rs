@@ -36,7 +36,10 @@
 
 use btx_core::rpc::RpcClient;
 use btx_core::swap_index::{parse_window, DEFAULT_WINDOW, MAX_WINDOW, MIN_WINDOW};
-use btx_core::witness::{WitnessOptions, WitnessServer, WITNESS_ADDR};
+use btx_core::witness::{
+    parse_max_blocks_behind, WitnessOptions, WitnessServer, DEFAULT_MAX_BLOCKS_BEHIND,
+    MAX_MAX_BLOCKS_BEHIND, WITNESS_ADDR,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -45,7 +48,7 @@ btx-witness — serve the fork-witness and swap routes from a BTX node
 
 USAGE:
     btx-witness --datadir <path> [--rpc <addr:port>] [--listen <addr:port>]
-                [--swap-window <blocks> | --no-swap]
+                [--swap-window <blocks> | --no-swap] [--max-blocks-behind <n>]
 
 ROUTES:
     GET /blocks/tip/height            GET /tx/<txid>/status
@@ -62,6 +65,12 @@ OPTIONS:
                            (default 100000, at least 144; a pruned node covers
                            what it still holds, if that is less)
     --no-swap              serve only the first three routes; no index is built
+    --max-blocks-behind <n>
+                           how many blocks the node may trail its outbound
+                           peers and still say unspent or not confirmed
+                           (default 3, at most 12). More slack answers more
+                           often, and can miss a spend in the blocks it trails;
+                           every swap answer says the lag in X-Btx-Blocks-Behind
     -h, --help             this
 
 A pruned node can serve all of these: pruning discards block data, not the
@@ -86,7 +95,20 @@ async fn main() {
             "--datadir" => datadir = args.next().map(PathBuf::from),
             "--rpc" => rpc = args.next().unwrap_or(rpc),
             "--listen" => listen = args.next().unwrap_or(listen),
-            "--no-swap" => opts = WitnessOptions::without_swap(),
+            "--no-swap" => opts.swap_window = None,
+            "--max-blocks-behind" => {
+                let v = args.next().unwrap_or_default();
+                match parse_max_blocks_behind(&v) {
+                    Some(n) => opts.max_blocks_behind = n,
+                    None => {
+                        eprintln!(
+                            "--max-blocks-behind needs a number of blocks from 0 to \
+                             {MAX_MAX_BLOCKS_BEHIND} (default {DEFAULT_MAX_BLOCKS_BEHIND}); got '{v}'"
+                        );
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--swap-window" => {
                 // One spelling, like every number this server reads: plain
                 // decimal, in range. A typo must not silently become the
