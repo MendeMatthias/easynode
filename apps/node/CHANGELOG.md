@@ -8,6 +8,29 @@ root).
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-11-28 · linux + windows (no mac build; the mac stays on the version it has)
+
+**A node can help light wallets check swaps (PRs #253, #254).** The node engine
+stays BTX v0.34.16; nothing changes for a node that only syncs or signs.
+
+- **The witness now answers the five routes a swap wallet checks.** A wallet
+  that swaps BTX against BTC with an HTLC asks several independent servers
+  whether a transaction is confirmed and unspent. A node whose witness you
+  opened to other machines (Settings: witness address `0.0.0.0` or any other
+  address that is not this machine only) now answers
+  `/tx/<txid>/status`, `/hex`, `/merkle-proof`, `/outspend/<vout>` and
+  `/block/<hash>/header`, byte for byte as Esplora (electrs) does, so any
+  easyNode can be one of those servers. A pruned node can do it too: it
+  answers from the blocks it still holds, and says "not found" (404) or "not
+  ready yet" (503) for anything else instead of guessing. On the default
+  loopback address nothing changes and no index is built.
+- **Behind a Cloudflare tunnel each visitor has its own rate limit.** The
+  public front (`deploy/esplora`) used to count the whole internet as one
+  client when it sat behind a tunnel; it now limits each client separately.
+- **The swap index rebuilds itself when a block it needs was pruned** once
+  the node has really pruned past it, so it cannot loop.
+
+
 ## [0.9.1] - 2026-11-27 · linux + windows (no mac build; the mac stays on the version it has)
 
 **Stop means stop, and Restart always restarts (PRs #244, #248).**
