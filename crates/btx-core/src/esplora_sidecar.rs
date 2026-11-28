@@ -649,6 +649,28 @@ mod tests {
     }
     use super::*;
 
+    /// The app runs whatever caddy it finds on PATH. An option only a recent
+    /// Caddy knows makes an older one refuse the whole file, and an opted-in
+    /// user's front stops starting after an update: 0.9.2's first build
+    /// emitted `trusted_proxies_unix` (Caddy 2.10) for everyone. The client
+    /// key is a `map` instead, which every Caddy 2 has.
+    #[test]
+    fn the_template_needs_no_recent_caddy_option() {
+        for newer in [
+            "trusted_proxies_unix",
+            "trusted_proxies",
+            "client_ip_headers",
+        ] {
+            assert!(
+                !CADDYFILE_TEMPLATE
+                    .lines()
+                    .any(|l| !l.trim_start().starts_with('#') && l.contains(newer)),
+                "the template uses `{newer}`"
+            );
+        }
+        assert!(CADDYFILE_TEMPLATE.contains("map {remote_host} {btx_client}"));
+    }
+
     #[test]
     fn the_template_carries_the_placeholders_the_app_sets() {
         for p in [

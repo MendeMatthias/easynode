@@ -37,6 +37,11 @@
 #   --datadir <path>     btxd's datadir, holding blocks/ and .cookie (default /var/lib/btx)
 #   --db-dir <path>      where electrs keeps its index (default /var/lib/electrs-db)
 #   --rpc <addr:port>    btxd's JSON-RPC (default 127.0.0.1:19334)
+#   --tunnel-socket <path>  behind a tunnel (Cloudflare): the front listens ONLY on
+#                        this unix socket (mode 0600, the service user's) and
+#                        takes no certificate; point the tunnel at it. Without
+#                        it the front serves --host over HTTPS on every
+#                        interface, as a certificate needs ports 80 and 443.
 #   --yes                actually do it; without this the plan is printed and nothing changes
 #
 # It prints exactly what it would write and changes nothing until --yes.
@@ -49,6 +54,7 @@ SVC_USER="${SUDO_USER:-$(id -un)}"
 DATADIR=/var/lib/btx
 DB_DIR=/var/lib/electrs-db
 RPC=127.0.0.1:19334
+TUNNEL_SOCKET=""
 APPLY=0
 
 while [ $# -gt 0 ]; do
@@ -59,6 +65,7 @@ while [ $# -gt 0 ]; do
     --datadir) DATADIR="${2:?--datadir needs a value}"; shift 2 ;;
     --db-dir)  DB_DIR="${2:?--db-dir needs a value}"; shift 2 ;;
     --rpc)     RPC="${2:?--rpc needs a value}"; shift 2 ;;
+    --tunnel-socket) TUNNEL_SOCKET="${2:?--tunnel-socket needs a path}"; shift 2 ;;
     --yes)     APPLY=1; shift ;;
     -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -75,6 +82,15 @@ case "$HOST" in
   *.*) : ;;
   *) echo "--host needs a dot: a full hostname, not '$HOST'" >&2; exit 2 ;;
 esac
+if [ -n "$TUNNEL_SOCKET" ]; then
+  case "$TUNNEL_SOCKET" in
+    /*) : ;;
+    *) echo "--tunnel-socket must be an absolute path: $TUNNEL_SOCKET" >&2; exit 2 ;;
+  esac
+  case "$TUNNEL_SOCKET" in
+    *[!a-zA-Z0-9/._-]*) echo "--tunnel-socket must be a plain path (no spaces or |): $TUNNEL_SOCKET" >&2; exit 2 ;;
+  esac
+fi
 
 say() { printf '  %s\n' "$*"; }
 run() { if [ "$APPLY" -eq 1 ]; then sudo "$@"; else printf '    would run: sudo %s\n' "$*"; fi; }
@@ -178,9 +194,28 @@ else
       "$HERE/btx-witness.service.template" > "$WORK/$BACKEND_UNIT"
 fi
 
-# The front runs as its own unit reading this directory's Caddyfile, with the
-# two placeholders supplied as environment. The Caddyfile is NOT copied: it is
-# read from the repository so an update to it is a git pull, not a re-install.
+# The front runs as its own unit reading a COPY of this directory's Caddyfile
+# at a fixed path, with every placeholder supplied as environment. Until 0.9.2
+# it read the repository's file in place, so whatever a clone had checked out
+# (a branch, a half-finished edit) became production at the next restart; an
+# update is now a re-run of this installer, which shows what it will write.
+CADDYFILE=/etc/btx-esplora/Caddyfile
+# A witness accepts no POST, so it does not advertise one.
+CORS_METHODS="GET, POST, OPTIONS"
+[ "$MODE" = witness ] && CORS_METHODS="GET, OPTIONS"
+if [ -n "$TUNNEL_SOCKET" ]; then
+  # Only the socket: nothing listens on TCP, and the header that names the
+  # client is read only there (Caddyfile.template, "WHO THE CLIENT IS"). Any
+  # Host: cloudflared sends the public name to a unix origin.
+  SITE=":3080"
+  BIND_LINE="bind unix/$TUNNEL_SOCKET|0600"
+  LISTEN_NOTE="# Only the unix socket $TUNNEL_SOCKET, which the tunnel alone uses."
+else
+  SITE="$HOST"
+  BIND_LINE=""
+  LISTEN_NOTE="# Ports 80 and 443 must reach this machine or Caddy cannot get a certificate.
+AmbientCapabilities=CAP_NET_BIND_SERVICE"
+fi
 cat > "$WORK/btx-esplora-front.service" <<UNIT
 [Unit]
 Description=easyNode Esplora front (Caddy: TLS, CORS, freshness headers)
@@ -190,14 +225,14 @@ Wants=network-online.target
 [Service]
 User=$SVC_USER
 Type=simple
-Environment=BTX_ESPLORA_HOST=$HOST
+Environment=BTX_ESPLORA_HOST=$SITE
 Environment=BTX_ESPLORA_RUN=/run
 Environment=BTX_ESPLORA_ELECTRS=$UPSTREAM
 Environment=BTX_ESPLORA_BTXD_RPC=$RPC
-# Ports 80 and 443 must reach this machine or Caddy cannot get a certificate.
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-ExecStart=$(command -v caddy) run --config $HERE/Caddyfile.template --adapter caddyfile
-ExecReload=$(command -v caddy) reload --config $HERE/Caddyfile.template --adapter caddyfile
+Environment="BTX_ESPLORA_BIND=$BIND_LINE"
+Environment="BTX_ESPLORA_CORS_METHODS=$CORS_METHODS"
+$LISTEN_NOTE
+ExecStart=$(command -v caddy) run --config $CADDYFILE --adapter caddyfile
 Restart=on-failure
 RestartSec=10
 
@@ -212,7 +247,12 @@ if [ "$MODE" = esplora ]; then
 else
   say "btx-witness.service          user $SVC_USER, datadir $DATADIR, two read-only routes"
 fi
-say "btx-esplora-front.service    host $HOST, config $HERE/Caddyfile.template"
+if [ -n "$TUNNEL_SOCKET" ]; then
+  say "btx-esplora-front.service    only on $TUNNEL_SOCKET (behind a tunnel), config $CADDYFILE"
+else
+  say "btx-esplora-front.service    https://$HOST on every interface, config $CADDYFILE"
+fi
+say "$CADDYFILE                   a copy of $HERE/Caddyfile.template"
 say "btx-staleness.service/.timer the freshness guardian, every 30s"
 say "/usr/local/bin/btx-staleness-check.sh"
 say "markers in /run (tmpfs; the guardian recreates them)"
@@ -220,6 +260,8 @@ say "markers in /run (tmpfs; the guardian recreates them)"
 echo
 echo "── install ──"
 run install -m 0755 "$HERE/btx-staleness-check.sh" /usr/local/bin/btx-staleness-check.sh
+run install -D -m 0644 "$HERE/Caddyfile.template" "$CADDYFILE"
+[ -n "$TUNNEL_SOCKET" ] && run install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$(dirname "$TUNNEL_SOCKET")"
 run install -m 0644 "$WORK/$BACKEND_UNIT" "/etc/systemd/system/$BACKEND_UNIT"
 run install -m 0644 "$WORK/btx-esplora-front.service" /etc/systemd/system/btx-esplora-front.service
 run install -m 0644 "$HERE/btx-staleness.service" /etc/systemd/system/btx-staleness.service
@@ -237,6 +279,21 @@ echo
 if [ "$APPLY" -ne 1 ]; then
   echo "Nothing was changed. Re-run with --yes to apply."
   exit 0
+fi
+if [ -n "$TUNNEL_SOCKET" ]; then
+cat <<NEXT
+The front listens only on $TUNNEL_SOCKET. Point the tunnel at it (cloudflared
+config.yml; no httpHostHeader, which cloudflared does not apply to a unix origin),
+and run cloudflared as $SVC_USER, the only user the socket admits:
+
+  ingress:
+    - hostname: $HOST
+      service: unix:$TUNNEL_SOCKET
+    - service: http_status:404
+
+Check it before the tunnel: curl --unix-socket $TUNNEL_SOCKET -H 'Host: $HOST' http://x/blocks/tip/height
+
+NEXT
 fi
 if [ "$MODE" = esplora ]; then
 cat <<NEXT

@@ -198,7 +198,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long writing a response may take, draining included. The largest
 /// answer (a post-quantum transaction's hex) is tens of kilobytes: seconds on
 /// the slowest real link, never ten.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(10)
+};
 
 /// How many requests may be in flight at once.
 ///
@@ -672,7 +676,9 @@ pub async fn answer_hex(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id) -> Reply {
             Some(hex) => reply(200, TEXT, hex),
             None => reply(500, TEXT, "the node returned a malformed transaction"),
         },
-        Err(AppError::Rpc { .. }) => reply(404, TEXT, TX_NOT_FOUND),
+        // "Not found" from a node that stopped following the chain is a claim
+        // about blocks it has not seen; gated like /status and /merkle-proof.
+        Err(AppError::Rpc { .. }) => miss_if_caught_up(rpc, reply(404, TEXT, TX_NOT_FOUND)).await,
         Err(e) => node_failed("getrawtransaction", &e),
     }
 }
@@ -882,13 +888,18 @@ pub const SWAP_MEDIAN_MAX_AGE_SECS: i64 = 60 * 60;
 /// 2026-11-28 the 3060 signer sat 8 to 12 blocks behind with `headers ==
 /// blocks` and `is_stale` false, and witness-1 answered `{"spent":false}` for
 /// an output btxscan already saw spent in its mempool. At the same time its
-/// peers' `synced_headers` stood above its tip. `synced_headers` counts only
-/// headers the node itself accepted from that peer, so a peer cannot claim a
-/// height it has not shown; `startingheight`, the height a peer merely states
-/// when it connects, is deliberately not read, since one confused outbound
-/// peer would then hold every answer at 503. Inbound peers are not read at
-/// all: anyone can connect and say anything. One block of slack is a block
-/// whose header arrived before its body, the normal order.
+/// peers' `synced_headers` stood above its tip.
+///
+/// `synced_headers` is the node's idea of each peer's best block. In BTX that
+/// is not only headers the peer sent and the node accepted: net_processing
+/// also seeds it from the signed frontier, from header towers a peer announces
+/// and from lost-twin claims. Every one of those only pushes toward 503, which
+/// is the safe direction, but it has a cost: an outbound peer on a heavier
+/// branch this node rejects, or one whose tower it was seeded from, holds every
+/// "unspent" at 503 for as long as it stays connected. `startingheight`, the
+/// height a peer merely states when it connects, is not read directly. Inbound
+/// peers are not read at all: anyone can connect and say anything. One block
+/// of slack is a block whose header arrived before its body, the normal order.
 ///
 /// It still cannot see a branch the node holds only as headers it has not
 /// accepted; nothing a node reports about itself can. That is why "unspent"
@@ -899,18 +910,16 @@ async fn node_is_caught_up(rpc: &dyn Rpc) -> Result<bool, AppError> {
         serde_json::from_value(raw.clone()).map_err(|e| AppError::Decode(e.to_string()))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let fresh = |field: &str, max_age: i64| {
-        raw.get(field)
-            .and_then(Value::as_i64)
-            .is_some_and(|t| t > 0 && now.saturating_sub(t) <= max_age)
-    };
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok());
     if info.initial_block_download
         || info.tip_unsafe_to_act_on()
         || info.network_height() > info.blocks + 2
-        || !fresh("time", SWAP_TIP_MAX_AGE_SECS)
-        || !fresh("mediantime", SWAP_MEDIAN_MAX_AGE_SECS)
+        || !tip_times_fresh(
+            raw.get("time").and_then(Value::as_i64),
+            raw.get("mediantime").and_then(Value::as_i64),
+            now,
+        )
     {
         return Ok(false);
     }
@@ -918,6 +927,39 @@ async fn node_is_caught_up(rpc: &dyn Rpc) -> Result<bool, AppError> {
         &rpc.call("getpeerinfo", json!([])).await?,
         info.blocks,
     ))
+}
+
+/// No wall clock this witness could be running under is older than this
+/// (2026-01-01); a clock that reads earlier is broken, not early.
+const PLAUSIBLE_NOW: i64 = 1_767_225_600;
+
+/// How far past this machine's clock a tip's timestamp may be before the
+/// CLOCK, not the tip, is the suspect: two hours, the most consensus lets a
+/// block run ahead of the network's time.
+const TIP_MAX_AHEAD_SECS: i64 = 2 * 60 * 60;
+
+/// The tip-time half of `node_is_caught_up`. Pure, so the rules are tested
+/// rather than trusted. Every way of not knowing reads as behind:
+///
+/// - a field the node did not report (or reported as 0 or less);
+/// - a clock that could not be read, or reads before `PLAUSIBLE_NOW`. Before
+///   0.9.2's last fix an unreadable clock became 0, every age came out
+///   negative, and every tip looked fresh;
+/// - a tip more than `TIP_MAX_AHEAD_SECS` past the clock: a clock running
+///   hours slow makes every age small, the same mistake by degrees.
+fn tip_times_fresh(time: Option<i64>, mediantime: Option<i64>, now: Option<i64>) -> bool {
+    let Some(now) = now.filter(|n| *n >= PLAUSIBLE_NOW) else {
+        return false;
+    };
+    let within = |t: Option<i64>, max_age: i64| {
+        t.is_some_and(|t| {
+            t > 0 && {
+                let age = now.saturating_sub(t);
+                (-TIP_MAX_AHEAD_SECS..=max_age).contains(&age)
+            }
+        })
+    };
+    within(time, SWAP_TIP_MAX_AGE_SECS) && within(mediantime, SWAP_MEDIAN_MAX_AGE_SECS)
 }
 
 /// See `node_is_caught_up`: some outbound peer has shown headers up to this
@@ -2337,12 +2379,25 @@ mod tests {
         wait_ready(&s, 288860).await;
         let t0 = "37f03c45f1ecf44b91b52c9b5ff7debc5067cf1669e0ab714b35ad3c35354fb5";
         let unknown = "5555555555555555555555555555555555555555555555555555555555555555";
+        let pending = "8888888888888888888888888888888888888888888888888888888888888888";
+        node.with(|st| {
+            st.mempool
+                .insert(pending.into(), json!({"hex": "00", "vin": []}))
+        });
         let unspent = format!("/tx/{t0}/outspend/7");
         let status_miss = format!("/tx/{unknown}/status");
         let proof_miss = format!("/tx/{unknown}/merkle-proof");
+        let hex_miss = format!("/tx/{unknown}/hex");
+        let unconfirmed = format!("/tx/{pending}/status");
         let healthy = |s: &WitnessServer| {
             let addr = s.addr;
-            let (u, m, p) = (unspent.clone(), status_miss.clone(), proof_miss.clone());
+            let (u, m, p, h, c) = (
+                unspent.clone(),
+                status_miss.clone(),
+                proof_miss.clone(),
+                hex_miss.clone(),
+                unconfirmed.clone(),
+            );
             async move {
                 assert_eq!(
                     fetch(addr, &u).await,
@@ -2356,18 +2411,32 @@ mod tests {
                     fetch(addr, &p).await,
                     (404, TEXT.into(), TX_NOT_CONFIRMED.into())
                 );
+                assert_eq!(
+                    fetch(addr, &h).await,
+                    (404, TEXT.into(), TX_NOT_FOUND.into())
+                );
+                assert_eq!(
+                    fetch(addr, &c).await,
+                    (200, JSON.into(), UNCONFIRMED_JSON.into())
+                );
             }
         };
         let stopped = |s: &WitnessServer, why: &'static str| {
             let addr = s.addr;
-            let (u, m, p) = (unspent.clone(), status_miss.clone(), proof_miss.clone());
+            let (u, m, p, h, c) = (
+                unspent.clone(),
+                status_miss.clone(),
+                proof_miss.clone(),
+                hex_miss.clone(),
+                unconfirmed.clone(),
+            );
             async move {
                 assert_eq!(
                     fetch(addr, &u).await,
                     (503, TEXT.into(), NODE_BEHIND.into()),
                     "{why}"
                 );
-                for path in [m, p] {
+                for path in [m, p, h, c] {
                     assert_eq!(
                         fetch(addr, &path).await,
                         (503, TEXT.into(), NODE_BEHIND_MISS.into()),
@@ -2474,6 +2543,158 @@ mod tests {
         let below = node.with(|st| st.active[1].clone());
         let r = answer_header(&node, &parse_id(&below).unwrap()).await;
         assert_eq!(r.status, 200, "{r:?}");
+    }
+
+    /// The tip-time rules, including every way of not knowing.
+    #[test]
+    fn tip_times_say_behind_whenever_they_cannot_say_fresh() {
+        let now = 1_795_900_000;
+        let fresh = Some(now - 60);
+        let median = Some(now - 600);
+        assert!(tip_times_fresh(fresh, median, Some(now)));
+        // Each field missing, or 0: behind.
+        assert!(!tip_times_fresh(None, median, Some(now)));
+        assert!(!tip_times_fresh(fresh, None, Some(now)));
+        assert!(!tip_times_fresh(Some(0), median, Some(now)));
+        assert!(!tip_times_fresh(fresh, Some(0), Some(now)));
+        // The tip is recent but its median time is over an hour old: a tip a
+        // miner dated ahead of real time, on a node that stopped.
+        assert!(!tip_times_fresh(
+            fresh,
+            Some(now - SWAP_MEDIAN_MAX_AGE_SECS - 1),
+            Some(now)
+        ));
+        assert!(tip_times_fresh(
+            fresh,
+            Some(now - SWAP_MEDIAN_MAX_AGE_SECS),
+            Some(now)
+        ));
+        assert!(!tip_times_fresh(
+            Some(now - SWAP_TIP_MAX_AGE_SECS - 1),
+            median,
+            Some(now)
+        ));
+        // A clock that cannot be read, or reads before 2026: behind. Before
+        // the fix an unreadable clock became 0 and every tip looked fresh.
+        assert!(!tip_times_fresh(fresh, median, None));
+        assert!(!tip_times_fresh(Some(1), Some(1), Some(0)));
+        assert!(!tip_times_fresh(fresh, median, Some(PLAUSIBLE_NOW - 1)));
+        // A tip hours past the clock: the clock is slow, not the tip fresh.
+        assert!(!tip_times_fresh(
+            Some(now + TIP_MAX_AHEAD_SECS + 1),
+            median,
+            Some(now)
+        ));
+        assert!(tip_times_fresh(Some(now + 30), median, Some(now)));
+    }
+
+    /// A client that asks for a large answer and never reads it holds no
+    /// node slot while the answer is written: a request behind eight such
+    /// clients is still answered at once, well before the (test) write
+    /// deadline could free their slots.
+    ///
+    /// The write deadline itself has no test here. Measured: with it removed,
+    /// a stalled client that starts reading receives 0.8 MB of 16 MB in five
+    /// seconds over loopback, so neither "the answer was cut short" nor "the
+    /// socket closed in time" separates the two cases without a long, flaky
+    /// test.
+    #[tokio::test]
+    async fn a_client_that_never_reads_holds_no_slot() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        // Far more than the kernel buffers on both sides hold, so writing it
+        // to a client that does not read really blocks.
+        let big = "ab".repeat(8 * 1024 * 1024);
+        let fat = "9999999999999999999999999999999999999999999999999999999999999999";
+        node.with(|st| {
+            st.mempool
+                .insert(fat.into(), json!({"hex": big, "vin": []}))
+        });
+        let s = serve(node.clone()).await;
+        wait_ready(&s, 288860).await;
+        let mut stalled = Vec::new();
+        for _ in 0..REQUEST_SLOTS + 1 {
+            let mut c = TcpStream::connect(s.addr).await.unwrap();
+            c.write_all(format!("GET /tx/{fat}/hex HTTP/1.1\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            stalled.push(c);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = tokio::time::timeout(
+            Duration::from_millis(1000),
+            ask(s.addr, "GET /block-height/288859 HTTP/1.1\r\n\r\n"),
+        )
+        .await
+        .expect("a request waited for clients that never read");
+        assert!(got.starts_with("HTTP/1.1 200"), "{got:?}");
+        drop(stalled);
+    }
+
+    /// The entry cap bounds the index WHILE it is built, not only once the
+    /// build ends: the peak is what the machine must have free.
+    #[tokio::test]
+    async fn the_entry_cap_holds_during_the_build() {
+        struct Peek {
+            node: Arc<ChainNode>,
+            index: Arc<SwapIndex>,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait]
+        impl Rpc for Peek {
+            async fn call(&self, method: &str, p: Value) -> AppResult<Value> {
+                if method == "getblock" {
+                    if let Ok(s) = self.index.state.try_read() {
+                        let st = s.stats();
+                        self.peak
+                            .fetch_max(st.txs + st.spends, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                self.node.call(method, p).await
+            }
+        }
+        // What the first two blocks hold together, read from an uncapped build.
+        let two = {
+            let node = ChainNode::from_fixture(&[288858, 288859]);
+            let index = SwapIndex::new(1000);
+            let gate = tokio::sync::Semaphore::new(1);
+            index.sync_once(&node, &gate).await.unwrap();
+            let st = index.state.read().await.stats();
+            st.txs + st.spends
+        };
+        // One less: the build passes the cap when it connects the second
+        // block, and only a trim DURING the build brings it back under before
+        // the third is read.
+        let cap = two - 1;
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let mut index = SwapIndex::new(1000);
+        index.max_entries = cap;
+        let index = Arc::new(index);
+        let peek = Peek {
+            node,
+            index: index.clone(),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let gate = tokio::sync::Semaphore::new(1);
+        index.sync_once(&peek, &gate).await.unwrap();
+        let st = index.state.read().await.stats();
+        assert!(st.blocks < 3, "nothing was capped: {st:?}");
+        let peak = peek.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak <= cap,
+            "the build held {peak} entries before trimming, cap {cap}"
+        );
+    }
+
+    /// A snapshot whose base IS the tip: the build must start at the tip, not
+    /// one past it, which btxd answers "Block height out of range".
+    #[tokio::test]
+    async fn a_snapshot_at_the_tip_does_not_start_past_the_tip() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        node.with(|st| st.snapshot_base = Some(288860));
+        let index = SwapIndex::new(1000);
+        let gate = tokio::sync::Semaphore::new(1);
+        let e = index.sync_once(node.as_ref(), &gate).await.unwrap_err();
+        assert!(!e.to_string().contains("out of range"), "{e}");
     }
 
     /// A node started from a UTXO snapshot that is still validating in the

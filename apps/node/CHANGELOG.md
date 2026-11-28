@@ -36,9 +36,10 @@ stays BTX v0.34.16; nothing changes for a node that only syncs or signs.
   put the Esplora front (`deploy/esplora`) and a public name in front of it,
   as witness-1.easybtx.com does.
 - **"Unspent" and "not confirmed" only from a node that is keeping up.** The
-  node's newest block must be under 30 minutes old, at least one outbound
-  peer must have shown it headers up to its tip, and none more than one block
-  past it; otherwise those answers are 503. Found live: witness-1's node sat
+  node's newest block must be under 30 minutes old by a clock that can be
+  read, at least one outbound peer must have shown it headers up to its tip,
+  and none more than one block past it; otherwise those answers are 503,
+  `/tx/<txid>/hex` "not found" included. Found live: witness-1's node sat
   8-12 blocks behind while believing it was caught up, and answered
   `{"spent":false}` for an output already spent in the network's mempool; its
   peers' headers showed the lag the node could not see.
@@ -47,16 +48,21 @@ stays BTX v0.34.16; nothing changes for a node that only syncs or signs.
   client may make 100 requests in any 5 seconds (it was 200 per 10), and the
   whole front 200 a second (`BTX_ESPLORA_MAX_RPS`). Behind a Cloudflare tunnel
   the front tells clients apart by Cloudflare's header, trusted only on a unix
-  socket the tunnel connects to (`BTX_ESPLORA_BIND`), never over TCP. **A
-  deployment behind a tunnel must move to the socket when it updates** (see
-  `deploy/esplora/README.md`): left on TCP, every visitor shares one client
-  limit. The guardian's `fresh` now also needs an independent tip
+  socket the tunnel connects to (`BTX_ESPLORA_BIND`), never over TCP; this
+  needs no recent Caddy, so the app's Esplora mode starts with any Caddy 2.
+  `install-systemd.sh` now installs a copy of the front's configuration
+  instead of running the clone's file, and takes `--tunnel-socket` for a
+  front behind a tunnel. **A deployment behind a tunnel must move to the
+  socket when it updates** (see `deploy/esplora/README.md`): left on TCP,
+  every visitor shares one client limit. The guardian's `fresh` now also needs an independent tip
   (api.btxscan.io or Byron Bay) no more than 3 blocks above the node, since
   the census it relies on can itself lag.
 - **Idle or slow-reading connections hold no node slot**: a slot is taken
   once a request has arrived and given back before the answer is written,
   and writing has its own deadline. The swap index keeps a node connection
   of its own, so a flood of requests cannot stop it following the chain.
+- **A witness restart costs its swap routes about fifteen minutes of 503**
+  while the index is read again; the hash routes answer throughout.
 - **The swap index rebuilds itself when a block it needs was pruned** once
   the node has really pruned past it, so it cannot loop. On a node started
   from a snapshot it starts above the snapshot, and it never holds more than
