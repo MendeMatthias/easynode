@@ -16,7 +16,12 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T="$(mktemp -d)"
-trap 'rm -rf "$T"' EXIT
+# Socket directories for the create/keep/refuse cases. Not under /tmp, which
+# the installer refuses for a socket (any user can claim a name there).
+C="${XDG_CACHE_HOME:-$HOME/.cache}"
+mkdir -p "$C"
+D="$(mktemp -d "$C/btx-install-test.XXXXXX")"
+trap 'rm -rf "$T" "$D"' EXIT
 
 pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m  %s\n' "$*"; pass=$((pass+1)); }
@@ -53,9 +58,13 @@ MYHOME="$(getent passwd "$ME" | cut -d: -f6)"
 echo "── a socket placed directly in a shared directory is refused ──"
 for sock in /front.sock /run/front.sock /var/run/front.sock /tmp/front.sock /var/tmp/front.sock \
             "$MYHOME/front.sock" /home/front.sock /run/a/b/front.sock relative/front.sock \
-            "/tmp/../run/front.sock"; do
+            "/tmp/../run/front.sock" /run//x/front.sock /tmp/btx-front/front.sock \
+            /var/tmp/btx-front/front.sock /dev/shm/btx-front/front.sock \
+            /run/systemd/front.sock /run/lock/front.sock; do
   out="$(plan --tunnel-socket "$sock")"; code=$?
-  if [ "$code" -eq 2 ] && ! printf '%s' "$out" | grep -q 'would run'; then
+  # Refused by the --tunnel-socket checks themselves, not some other exit 2.
+  if [ "$code" -eq 2 ] && printf '%s' "$out" | grep -q -- '--tunnel-socket' \
+     && ! printf '%s' "$out" | grep -q 'would run'; then
     ok "refused: $sock"
   else
     bad "not refused (exit $code): $sock"
@@ -83,29 +92,29 @@ printf '%s' "$out" | grep -q 'AmbientCapabilities' \
 
 echo
 echo "── a new directory is created, an existing one never touched ──"
-fresh="$T/new-dir/front.sock"
+fresh="$D/new-dir/front.sock"
 out="$(plan --tunnel-socket "$fresh")"
-if printf '%s' "$out" | grep -qF "would run: sudo install -d -m 0700 -o $ME -g $(id -gn) $T/new-dir"; then
+if printf '%s' "$out" | grep -qF "would run: sudo install -d -m 0700 -o $ME -g $(id -gn) $D/new-dir"; then
   ok "a socket directory that does not exist is created, 0700, the service user's"
 else
-  bad "no install -d for $T/new-dir: $(printf '%s' "$out" | grep 'install -d')"
+  bad "no install -d for $D/new-dir: $(printf '%s' "$out" | grep 'install -d')"
 fi
-mkdir -m 0700 "$T/mine"
-out="$(plan --tunnel-socket "$T/mine/front.sock")"; code=$?
+mkdir -m 0700 "$D/mine"
+out="$(plan --tunnel-socket "$D/mine/front.sock")"; code=$?
 if [ "$code" -eq 0 ] && ! printf '%s' "$out" | grep -q 'install -d'; then
   ok "an existing 0700 directory of the user's is used as it is, not chowned or chmodded"
 else
-  bad "existing $T/mine: exit $code, $(printf '%s' "$out" | grep 'install -d')"
+  bad "existing $D/mine: exit $code, $(printf '%s' "$out" | grep 'install -d')"
 fi
-mkdir -m 0755 "$T/open"
-out="$(plan --tunnel-socket "$T/open/front.sock")"; code=$?
+mkdir -m 0755 "$D/open"
+out="$(plan --tunnel-socket "$D/open/front.sock")"; code=$?
 if [ "$code" -eq 2 ] && ! printf '%s' "$out" | grep -q 'would run'; then
   ok "an existing directory others can enter is refused, and left as it is"
 else
-  bad "existing 0755 $T/open was not refused (exit $code)"
+  bad "existing 0755 $D/open was not refused (exit $code)"
 fi
-[ "$(stat -c '%a' "$T/open")" = "755" ] && ok "and its mode is still 755" || bad "its mode changed"
-out="$(plan --tunnel-socket "$T/no/such/parent/front.sock")"; code=$?
+[ "$(stat -c '%a' "$D/open")" = "755" ] && ok "and its mode is still 755" || bad "its mode changed"
+out="$(plan --tunnel-socket "$D/no/such/parent/front.sock")"; code=$?
 [ "$code" -eq 2 ] && ok "a chain of missing parents is refused" || bad "missing parents not refused (exit $code)"
 
 echo

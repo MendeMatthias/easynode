@@ -89,7 +89,7 @@ if [ -n "$TUNNEL_SOCKET" ]; then
   esac
   case "$TUNNEL_SOCKET" in
     *[!a-zA-Z0-9/._-]*) echo "--tunnel-socket must be a plain path (no spaces or |): $TUNNEL_SOCKET" >&2; exit 2 ;;
-    */./*|*/../*|*/.|*/..) echo "--tunnel-socket must not contain . or .. : $TUNNEL_SOCKET" >&2; exit 2 ;;
+    */./*|*/../*|*/.|*/..|*//*) echo "--tunnel-socket must not contain ., .. or //: $TUNNEL_SOCKET" >&2; exit 2 ;;
   esac
   # THE SOCKET GETS A DIRECTORY OF ITS OWN, and this script never changes the
   # owner or mode of a directory that already exists. A socket placed directly
@@ -97,7 +97,8 @@ if [ -n "$TUNNEL_SOCKET" ]; then
   # chowned to the service user and made 0700, which breaks every other
   # program that uses it; and a directory under /run is gone after a reboot.
   SOCK_DIR="$(dirname "$TUNNEL_SOCKET")"
-  SVC_HOME="$(getent passwd "$SVC_USER" | cut -d: -f6)"
+  SVC_HOME="$(getent passwd "$SVC_USER" | cut -d: -f6 || true)"
+  [ -n "$SVC_HOME" ] || { echo "--tunnel-socket: no such user $SVC_USER" >&2; exit 2; }
   SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || true)"
   RUNTIME_DIR=""
   case "$SOCK_DIR" in
@@ -110,9 +111,22 @@ if [ -n "$TUNNEL_SOCKET" ]; then
       echo "--tunnel-socket under /run must be /run/<name>/<socket>, one level deep," >&2
       echo "       which systemd recreates at every start (RuntimeDirectory=): $TUNNEL_SOCKET" >&2
       exit 2 ;;
+    /tmp/*|/var/tmp/*|/dev/shm/*)
+      echo "--tunnel-socket must not be under $(echo "$SOCK_DIR" | cut -d/ -f1-2)/: any local user can" >&2
+      echo "       create that directory first and put their own socket where the tunnel" >&2
+      echo "       connects, and a tmpfs one is gone after a reboot. Use /run/<name>/." >&2
+      exit 2 ;;
     /run/*)
       # systemd creates /run/<name> owned by the service user, mode 0700, at
-      # every start: it survives reboots, and nothing here creates it.
+      # every start: it survives reboots, and nothing here creates it. But
+      # systemd also RE-OWNS an existing RuntimeDirectory= and removes it when
+      # the unit stops, so a name that already exists and is not this
+      # service's (/run/user, /run/systemd, /run/lock, ...) is refused.
+      if [ -e "$SOCK_DIR" ] && [ "$(stat -c '%U' "$SOCK_DIR")" != "$SVC_USER" ]; then
+        echo "--tunnel-socket: $SOCK_DIR already exists and is not $SVC_USER's. systemd would" >&2
+        echo "       take it over and delete it when the front stops; pick a new name." >&2
+        exit 2
+      fi
       RUNTIME_DIR="${SOCK_DIR#/run/}" ;;
     *)
       if [ -e "$SOCK_DIR" ]; then
