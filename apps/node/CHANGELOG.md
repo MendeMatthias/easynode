@@ -8,6 +8,18 @@ root).
 
 ## [Unreleased]
 
+- **A witness may trail its peers by a few blocks and still say "unspent"**
+  (`btx-witness --max-blocks-behind <n>`, 0 to 12, default 3; the app uses 3).
+  0.9.2 allowed one block, and witness-1, whose node trails its peers by 2 to
+  9 blocks while it verifies each block, answered 503 to almost every
+  "unspent". The trade, plainly: an "unspent" from a node up to n blocks
+  behind can miss a spend in those blocks, or one still in a mempool it has
+  not seen. Every swap answer now says how far behind the node is
+  (`X-Btx-Blocks-Behind`, which the `deploy/esplora` front exposes to
+  browsers), so a
+  wallet can hold it to a stricter rule; and a wallet must take "unspent" from
+  its quorum of witnesses, never from one. Every other check is unchanged.
+
 ## [0.9.2] - 2026-11-28 · linux + windows (no mac build; the mac stays on the version it has)
 
 **A node can help light wallets check swaps (PRs #253, #254).** The node engine

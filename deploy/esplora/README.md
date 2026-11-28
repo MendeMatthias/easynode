@@ -266,7 +266,7 @@ listens on a socket, so for it a header changes nothing.
 `BTX_ESPLORA_CLIENT_WINDOW` (default 100 in 5 s, a wallet's whole burst when it
 scans addresses); then the whole front, `BTX_ESPLORA_MAX_RPS` (default 200) in
 any 1 s, which is what bounds the work behind it (a witness answer costs its
-node up to five RPCs). Per client first, so one client cannot spend the total
+node up to seven RPCs). Per client first, so one client cannot spend the total
 for everyone else. The plugin keeps 24 bytes per allowed event per key until a
 sweep (every 2 s here) finds the key idle, so a client that changes address on
 every request (an IPv6 /64) costs about 2.4 KB for about 7 s, not the 5 KB for

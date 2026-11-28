@@ -218,10 +218,15 @@ u="$(hdr "$F/blocks/tip/height" | grep -ci '^x-btx-upstream: local$')"
 echo
 echo "── CORS exactly once, whatever upstream sends ──"
 # The stub sends its own on every response; duplicates are what browsers reject.
-for h in access-control-allow-origin access-control-allow-methods; do
+for h in access-control-allow-origin access-control-allow-methods access-control-expose-headers; do
   n="$(hdr "$F/blocks/tip/height" | grep -ci "^$h:")"
   [ "$n" = "1" ] && ok "$h present exactly once" || bad "$h appeared $n times (upstream's must be stripped)"
 done
+ex="$(hdr "$F/blocks/tip/height" | grep -i '^access-control-expose-headers:')"
+case "$ex" in
+  *X-Btx-Freshness*X-Btx-Blocks-Behind*) ok "the freshness and lag headers are exposed to browsers" ;;
+  *) bad "Access-Control-Expose-Headers is '$ex'; a browser wallet cannot read X-Btx-*" ;;
+esac
 pre="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X OPTIONS \
   -H 'Origin: https://pq-wallet.com' -H 'Access-Control-Request-Method: POST' "$F/tx")"
 [ "$pre" = "204" ] && ok "OPTIONS preflight -> 204" || bad "OPTIONS preflight -> $pre, expected 204"

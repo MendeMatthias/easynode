@@ -129,6 +129,11 @@
 	}
 	header Access-Control-Allow-Origin "*"
 	header Access-Control-Allow-Methods "{$BTX_ESPLORA_CORS_METHODS:GET, POST, OPTIONS}"
+	# A browser hides every response header a CORS answer does not expose. A
+	# wallet needs these two: how fresh this endpoint is, and (on a witness's
+	# swap routes) how many blocks its node trails its peers, to apply a rule
+	# stricter than the witness's own.
+	header Access-Control-Expose-Headers "X-Btx-Freshness, X-Btx-Blocks-Behind"
 	header -Server
 	header X-Content-Type-Options "nosniff"
 
@@ -195,7 +200,7 @@
 	# ORDER. Two `rate_limit` blocks run in the order written. Per client
 	# first, so one client cannot spend the total for everyone else; then the
 	# total, which is what bounds the work behind this front: a btx-witness
-	# answer costs the node up to five RPCs, and nothing else here caps how
+	# answer costs the node up to seven RPCs, and nothing else here caps how
 	# many clients ask at once. The total is also a lever: a client that rotates
 	# addresses (an IPv6 /64) gets past the per-client limit and can spend it
 	# for everyone, a global 429. A Cloudflare rate-limiting rule at the edge

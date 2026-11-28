@@ -217,7 +217,8 @@ const WRITE_TIMEOUT: Duration = if cfg!(test) {
 /// thousands of answers a second.
 ///
 /// A slot is held for as long as the node takes to answer (up to the RPC
-/// client's 60 s per call, five calls in a row for an outspend), and that is
+/// client's 60 s per call, up to seven calls in a row for an outspend: five
+/// for the answer, two for its freshness check), and that is
 /// deliberate. A per-answer deadline that answered 503 and freed the slot was
 /// written and withdrawn on 2026-11-28: dropping the call does not stop btxd
 /// working on it, so a node that is slow but alive would be sent eight new
@@ -401,6 +402,11 @@ pub fn http_response(status: u16, body: &str) -> Vec<u8> {
 
 /// The same response with a stated content type; the signer window is JSON.
 pub fn http_response_typed(status: u16, content_type: &str, body: &str) -> Vec<u8> {
+    http_response_with(status, content_type, body, "")
+}
+
+/// `http_response_typed` with extra header lines, each ending in CRLF.
+fn http_response_with(status: u16, content_type: &str, body: &str, extra: &str) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -414,6 +420,7 @@ pub fn http_response_typed(status: u16, content_type: &str, body: &str) -> Vec<u
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         {extra}\
          Connection: close\r\n\
          \r\n\
          {body}",
@@ -465,6 +472,9 @@ pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// How far the node trails its outbound peers, when known: sent as
+    /// `X-Btx-Blocks-Behind` (see `BLOCKS_BEHIND_HEADER`).
+    pub behind: Option<u64>,
 }
 
 /// electrs' content types, exactly: `application/json` for the JSON routes,
@@ -477,6 +487,7 @@ fn reply(status: u16, content_type: &'static str, body: impl Into<String>) -> Re
         status,
         content_type,
         body: body.into(),
+        behind: None,
     }
 }
 
@@ -632,13 +643,13 @@ pub async fn answer_status(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id) -> Reply
         };
     }
     match rpc.call("getmempoolentry", json!([id_hex(txid)])).await {
-        Ok(_) => return miss_if_caught_up(rpc, reply(200, JSON, UNCONFIRMED_JSON)).await,
+        Ok(_) => return miss_if_caught_up(rpc, index, reply(200, JSON, UNCONFIRMED_JSON)).await,
         Err(AppError::Rpc { .. }) => {}
         Err(e) => return node_failed("getmempoolentry", &e),
     }
     match recheck(rpc, index, |s| s.tx(txid)).await {
         Ok(Recheck::Found(b)) => reply(200, JSON, status_json(&b)),
-        Ok(Recheck::Missing) => miss_if_caught_up(rpc, reply(404, TEXT, TX_NOT_FOUND)).await,
+        Ok(Recheck::Missing) => miss_if_caught_up(rpc, index, reply(404, TEXT, TX_NOT_FOUND)).await,
         Ok(Recheck::Behind) => catching_up(index),
         Err(e) => node_failed("getbestblockhash", &e),
     }
@@ -678,7 +689,9 @@ pub async fn answer_hex(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id) -> Reply {
         },
         // "Not found" from a node that stopped following the chain is a claim
         // about blocks it has not seen; gated like /status and /merkle-proof.
-        Err(AppError::Rpc { .. }) => miss_if_caught_up(rpc, reply(404, TEXT, TX_NOT_FOUND)).await,
+        Err(AppError::Rpc { .. }) => {
+            miss_if_caught_up(rpc, index, reply(404, TEXT, TX_NOT_FOUND)).await
+        }
         Err(e) => node_failed("getrawtransaction", &e),
     }
 }
@@ -704,7 +717,7 @@ pub async fn answer_merkle_proof(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id) ->
             Ok(Recheck::Found(Ok(p))) => reply(200, JSON, proof_json(&p)),
             Ok(Recheck::Found(Err(()))) => reply(500, TEXT, MERKLE_MISMATCH),
             Ok(Recheck::Missing) => {
-                miss_if_caught_up(rpc, reply(404, TEXT, TX_NOT_CONFIRMED)).await
+                miss_if_caught_up(rpc, index, reply(404, TEXT, TX_NOT_CONFIRMED)).await
             }
             Ok(Recheck::Behind) => catching_up(index),
             Err(e) => node_failed("getbestblockhash", &e),
@@ -832,9 +845,15 @@ pub async fn answer_outspend(rpc: &dyn Rpc, index: &SwapIndex, txid: &Id, vout: 
     // Complete up to the node's tip is only "unspent" if that tip is the
     // network's: a node still syncing, or one that stopped following the
     // chain, has not seen the blocks a spend may be in.
-    match node_is_caught_up(rpc).await {
-        Ok(true) => reply(200, JSON, UNSPENT_JSON),
-        Ok(false) => reply(503, TEXT, NODE_BEHIND),
+    match node_is_caught_up(rpc, index.max_blocks_behind).await {
+        Ok(c) => Reply {
+            behind: c.behind,
+            ..if c.ok {
+                reply(200, JSON, UNSPENT_JSON)
+            } else {
+                reply(503, TEXT, NODE_BEHIND)
+            }
+        },
         Err(e) => node_failed("the freshness check", &e),
     }
 }
@@ -882,7 +901,8 @@ pub const SWAP_MEDIAN_MAX_AGE_SECS: i64 = 60 * 60;
 ///   app's UI test, which reads a missing time as unknown;
 /// - what its OUTBOUND peers have shown it (`getpeerinfo`): at least one
 ///   whose headers reach this node's tip, and none whose headers reach more
-///   than one block past it.
+///   than `max_behind` blocks past it (`--max-blocks-behind`, default
+///   `DEFAULT_MAX_BLOCKS_BEHIND`).
 ///
 /// The last is the one that catches a node that cannot see its own lag. On
 /// 2026-11-28 the 3060 signer sat 8 to 12 blocks behind with `headers ==
@@ -898,13 +918,22 @@ pub const SWAP_MEDIAN_MAX_AGE_SECS: i64 = 60 * 60;
 /// branch this node rejects, or one whose tower it was seeded from, holds every
 /// "unspent" at 503 for as long as it stays connected. `startingheight`, the
 /// height a peer merely states when it connects, is not read directly. Inbound
-/// peers are not read at all: anyone can connect and say anything. One block
-/// of slack is a block whose header arrived before its body, the normal order.
+/// peers are not read at all: anyone can connect and say anything.
+///
+/// THE SLACK IS A TRADE, decided by the owner on 2026-11-29. With one block
+/// of slack (a header that arrived before its body) witness-1 answered 503 to
+/// nearly every "unspent", because its signer trails its peers by 2 to 9
+/// blocks at ~80 s a block of MatMul verification. With `max_behind` blocks of
+/// slack, an "unspent" can miss a spend confirmed in those last blocks, or one
+/// still in a mempool this node never saw. That is why every swap answer
+/// carries `X-Btx-Blocks-Behind`, so a wallet can apply a stricter rule of its
+/// own, and why a wallet must take "unspent" from a quorum, never from one
+/// witness.
 ///
 /// It still cannot see a branch the node holds only as headers it has not
 /// accepted; nothing a node reports about itself can. That is why "unspent"
 /// is never proof to a swap client.
-async fn node_is_caught_up(rpc: &dyn Rpc) -> Result<bool, AppError> {
+async fn node_is_caught_up(rpc: &dyn Rpc, max_behind: u32) -> Result<CaughtUp, AppError> {
     let raw = rpc.call("getblockchaininfo", json!([])).await?;
     let info: crate::node_api::BlockchainInfo =
         serde_json::from_value(raw.clone()).map_err(|e| AppError::Decode(e.to_string()))?;
@@ -912,21 +941,63 @@ async fn node_is_caught_up(rpc: &dyn Rpc) -> Result<bool, AppError> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok());
-    if info.initial_block_download
-        || info.tip_unsafe_to_act_on()
-        || info.network_height() > info.blocks + 2
-        || !tip_times_fresh(
+    // The peers are read whatever the other signals say, so a refusal still
+    // carries how far behind the node is.
+    let peers = peers_agree(
+        &rpc.call("getpeerinfo", json!([])).await?,
+        info.blocks,
+        max_behind,
+    );
+    let ok = !info.initial_block_download
+        && !info.tip_unsafe_to_act_on()
+        && info.network_height() <= info.blocks + 2
+        && tip_times_fresh(
             raw.get("time").and_then(Value::as_i64),
             raw.get("mediantime").and_then(Value::as_i64),
             now,
         )
-    {
-        return Ok(false);
+        && peers.ok;
+    Ok(CaughtUp {
+        ok,
+        behind: peers.behind,
+    })
+}
+
+/// What `node_is_caught_up` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaughtUp {
+    /// "Unspent" and "not confirmed" may be said.
+    ok: bool,
+    /// How far the highest outbound peer's headers reach past this node's
+    /// tip, floored at 0; `None` when no outbound peer has shown any headers.
+    behind: Option<u64>,
+}
+
+/// How many blocks a node may trail its outbound peers and still say
+/// "unspent" or "not confirmed", unless `--max-blocks-behind` says otherwise.
+/// See `node_is_caught_up` for what this trades away.
+pub const DEFAULT_MAX_BLOCKS_BEHIND: u32 = 3;
+
+/// The most `--max-blocks-behind` accepts: twelve blocks, about eighteen
+/// minutes. Past that, "unspent" says little about the chain as it is.
+pub const MAX_MAX_BLOCKS_BEHIND: u32 = 12;
+
+/// The response header every swap-route answer carries: how many blocks the
+/// node trails its outbound peers (`CaughtUp::behind`). Left out when no
+/// outbound peer has shown any headers, where "0" would be a claim.
+pub const BLOCKS_BEHIND_HEADER: &str = "X-Btx-Blocks-Behind";
+
+/// `--max-blocks-behind` in its one spelling: decimal digits only, no sign,
+/// no leading zero ("0" itself is fine), at most `MAX_MAX_BLOCKS_BEHIND`.
+pub fn parse_max_blocks_behind(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 2 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    Ok(peers_agree(
-        &rpc.call("getpeerinfo", json!([])).await?,
-        info.blocks,
-    ))
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    let n: u32 = s.parse().ok()?;
+    (n <= MAX_MAX_BLOCKS_BEHIND).then_some(n)
 }
 
 /// No wall clock this witness could be running under is older than this
@@ -963,10 +1034,11 @@ fn tip_times_fresh(time: Option<i64>, mediantime: Option<i64>, now: Option<i64>)
 }
 
 /// See `node_is_caught_up`: some outbound peer has shown headers up to this
-/// node's tip, and none more than one block past it.
-fn peers_agree(peers: &Value, blocks: u64) -> bool {
+/// node's tip, and none more than `max_behind` blocks past it. Pure.
+fn peers_agree(peers: &Value, blocks: u64, max_behind: u32) -> CaughtUp {
     let blocks = i64::try_from(blocks).unwrap_or(i64::MAX);
     let mut confirming = false;
+    let mut highest: Option<i64> = None;
     for p in peers.as_array().into_iter().flatten() {
         if p.get("inbound").and_then(Value::as_bool) != Some(false) {
             continue;
@@ -975,21 +1047,41 @@ fn peers_agree(peers: &Value, blocks: u64) -> bool {
             .get("synced_headers")
             .and_then(Value::as_i64)
             .unwrap_or(-1);
-        if synced > blocks.saturating_add(1) {
-            return false;
+        if synced < 0 {
+            continue;
         }
+        highest = Some(highest.map_or(synced, |h| h.max(synced)));
         confirming |= synced >= blocks;
     }
-    confirming
+    let behind = highest.map(|h| u64::try_from(h.saturating_sub(blocks)).unwrap_or(0));
+    CaughtUp {
+        ok: confirming && behind.is_some_and(|b| b <= u64::from(max_behind)),
+        behind,
+    }
+}
+
+/// How far the node trails its outbound peers, for the header on an answer
+/// that did not need the full check. `None` if the node could not be asked.
+async fn blocks_behind(rpc: &dyn Rpc) -> Option<u64> {
+    let info = rpc.call("getblockchaininfo", json!([])).await.ok()?;
+    let blocks = info.get("blocks").and_then(Value::as_u64)?;
+    let peers = rpc.call("getpeerinfo", json!([])).await.ok()?;
+    peers_agree(&peers, blocks, 0).behind
 }
 
 /// A "not found" or "unconfirmed" is only said by a node that is caught up:
 /// a node that stopped following the chain has not seen the block that would
 /// confirm the transaction, and would say so with confidence.
-async fn miss_if_caught_up(rpc: &dyn Rpc, miss: Reply) -> Reply {
-    match node_is_caught_up(rpc).await {
-        Ok(true) => miss,
-        Ok(false) => reply(503, TEXT, NODE_BEHIND_MISS),
+async fn miss_if_caught_up(rpc: &dyn Rpc, index: &SwapIndex, miss: Reply) -> Reply {
+    match node_is_caught_up(rpc, index.max_blocks_behind).await {
+        Ok(c) => Reply {
+            behind: c.behind,
+            ..if c.ok {
+                miss
+            } else {
+                reply(503, TEXT, NODE_BEHIND_MISS)
+            }
+        },
         Err(e) => node_failed("the freshness check", &e),
     }
 }
@@ -1151,6 +1243,7 @@ async fn serve_one(
         },
         _ => None,
     };
+    let mut extra = String::new();
     let (status, body) = match parsed {
         Err(code) => (code, String::new()),
         Ok(r) => match r {
@@ -1158,6 +1251,23 @@ async fn serve_one(
                 Some(index) => {
                     let got = answer_swap(rpc.as_ref(), index, r).await;
                     content_type = got.content_type;
+                    // Every swap answer says how far the node trails its
+                    // peers, so a wallet can hold it to a stricter rule.
+                    // Looked up only for an answer the node gave (200 or
+                    // 404). After a failure (500, or a 503 such as "the
+                    // mempool cannot be read") a node that has just failed
+                    // must not be asked twice more: on a hung btxd that would
+                    // double how long the slot is held (see MAX_INFLIGHT).
+                    let behind = match got.behind {
+                        Some(b) => Some(b),
+                        None if matches!(got.status, 200 | 404) => {
+                            blocks_behind(rpc.as_ref()).await
+                        }
+                        None => None,
+                    };
+                    if let Some(b) = behind {
+                        extra = format!("{BLOCKS_BEHIND_HEADER}: {b}\r\n");
+                    }
                     (got.status, got.body)
                 }
                 // Started without a swap index: these routes do not exist.
@@ -1191,7 +1301,7 @@ async fn serve_one(
     drop(slot);
     // And the write has a deadline of its own, so the same client cannot hold
     // one of MAX_CONNECTIONS indefinitely either.
-    let response = http_response_typed(status, content_type, &body);
+    let response = http_response_with(status, content_type, &body, &extra);
     let _ = tokio::time::timeout(WRITE_TIMEOUT, async {
         let _ = stream.write_all(&response).await;
         let _ = stream.flush().await;
@@ -1223,6 +1333,9 @@ pub struct WitnessOptions {
     /// routes out entirely: they answer 404 and the node is asked nothing
     /// extra.
     pub swap_window: Option<u32>,
+    /// How many blocks the node may trail its outbound peers and still say
+    /// "unspent" or "not confirmed" (`--max-blocks-behind`).
+    pub max_blocks_behind: u32,
 }
 
 impl Default for WitnessOptions {
@@ -1230,6 +1343,7 @@ impl Default for WitnessOptions {
     fn default() -> Self {
         Self {
             swap_window: Some(crate::swap_index::DEFAULT_WINDOW),
+            max_blocks_behind: DEFAULT_MAX_BLOCKS_BEHIND,
         }
     }
 }
@@ -1249,7 +1363,10 @@ impl WitnessOptions {
 
     /// The witness as it was before the swap routes: hash routes and signers.
     pub fn without_swap() -> Self {
-        Self { swap_window: None }
+        Self {
+            swap_window: None,
+            max_blocks_behind: DEFAULT_MAX_BLOCKS_BEHIND,
+        }
     }
 }
 
@@ -1288,7 +1405,11 @@ impl WitnessServer {
         let requests = Arc::new(tokio::sync::Semaphore::new(REQUEST_SLOTS));
         let index_gate = Arc::new(tokio::sync::Semaphore::new(INDEX_SLOTS));
         let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-        let index = opts.swap_window.map(|w| Arc::new(SwapIndex::new(w)));
+        let index = opts.swap_window.map(|w| {
+            let mut index = SwapIndex::new(w);
+            index.max_blocks_behind = opts.max_blocks_behind.min(MAX_MAX_BLOCKS_BEHIND);
+            Arc::new(index)
+        });
         let index_task = index.clone().map(|index| {
             let rpc = rpc.clone();
             let gate = index_gate.clone();
@@ -2470,11 +2591,11 @@ mod tests {
         stopped(&s, "peers that show nothing").await;
         node.with(|st| st.peers_blind = false);
         // The C1 case: headers == blocks and every other signal fine, but the
-        // outbound peers have shown headers two blocks past the tip.
-        node.with(|st| st.peers_ahead = 2);
-        stopped(&s, "peers two blocks ahead").await;
-        // One block ahead is a header that arrived before its body.
-        node.with(|st| st.peers_ahead = 1);
+        // outbound peers have shown headers past the tip: refused one block
+        // past the allowed lag (DEFAULT_MAX_BLOCKS_BEHIND), answered at it.
+        node.with(|st| st.peers_ahead = i64::from(DEFAULT_MAX_BLOCKS_BEHIND) + 1);
+        stopped(&s, "peers one block past the allowed lag").await;
+        node.with(|st| st.peers_ahead = i64::from(DEFAULT_MAX_BLOCKS_BEHIND));
         healthy(&s).await;
         node.with(|st| st.peers_ahead = 0);
         // An inbound peer's claim counts for nothing.
@@ -2543,6 +2664,129 @@ mod tests {
         let below = node.with(|st| st.active[1].clone());
         let r = answer_header(&node, &parse_id(&below).unwrap()).await;
         assert_eq!(r.status, 200, "{r:?}");
+    }
+
+    /// The lag rule alone: answered at exactly `n` blocks behind the
+    /// highest outbound peer, refused at `n + 1`; inbound peers and peers that
+    /// have shown nothing do not count; the lag is reported either way.
+    #[test]
+    fn the_peer_lag_is_allowed_up_to_n_and_reported() {
+        let peers = |ahead: &[i64], inbound_far: bool| {
+            let mut v: Vec<Value> = ahead
+                .iter()
+                .map(|a| json!({"inbound": false, "synced_headers": 1000 + a}))
+                .collect();
+            v.push(json!({"inbound": false, "synced_headers": -1}));
+            if inbound_far {
+                v.push(json!({"inbound": true, "synced_headers": 5000}));
+            }
+            json!(v)
+        };
+        for n in [0u32, 3, 6, 12] {
+            let at = peers_agree(&peers(&[0, i64::from(n)], true), 1000, n);
+            assert_eq!(
+                at,
+                CaughtUp {
+                    ok: true,
+                    behind: Some(u64::from(n))
+                },
+                "n={n}"
+            );
+            let past = peers_agree(&peers(&[0, i64::from(n) + 1], false), 1000, n);
+            assert_eq!(
+                past,
+                CaughtUp {
+                    ok: false,
+                    behind: Some(u64::from(n) + 1)
+                },
+                "n={n}"
+            );
+        }
+        // Every peer behind this node: nobody confirms the tip; lag 0.
+        assert_eq!(
+            peers_agree(&peers(&[-2], false), 1000, 3),
+            CaughtUp {
+                ok: false,
+                behind: Some(0)
+            }
+        );
+        // No outbound peer has shown anything: unknown, not "0 behind".
+        assert_eq!(
+            peers_agree(&json!([{"inbound": false, "synced_headers": -1}]), 1000, 3),
+            CaughtUp {
+                ok: false,
+                behind: None
+            }
+        );
+    }
+
+    #[test]
+    fn max_blocks_behind_has_exactly_one_spelling() {
+        assert_eq!(parse_max_blocks_behind("0"), Some(0));
+        assert_eq!(parse_max_blocks_behind("3"), Some(3));
+        assert_eq!(parse_max_blocks_behind("12"), Some(MAX_MAX_BLOCKS_BEHIND));
+        for bad in [
+            "", "+3", "-1", "13", "03", "00", " 3", "3 ", "1e1", "100", "３",
+        ] {
+            assert_eq!(parse_max_blocks_behind(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The full path with `--max-blocks-behind 6`: "unspent" at six blocks
+    /// behind, 503 at seven, and every swap answer (a confirmed status, an
+    /// unspent, a refusal) carries X-Btx-Blocks-Behind with the lag.
+    #[tokio::test]
+    async fn the_lag_is_configurable_and_every_swap_answer_reports_it() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let opts = WitnessOptions {
+            max_blocks_behind: 6,
+            ..WitnessOptions::default()
+        };
+        let s = WitnessServer::start_with(node.clone(), "127.0.0.1:0", opts)
+            .await
+            .unwrap();
+        wait_ready(&s, 288860).await;
+        let t0 = "37f03c45f1ecf44b91b52c9b5ff7debc5067cf1669e0ab714b35ad3c35354fb5";
+        let head = |raw: &str| raw.split("\r\n\r\n").next().unwrap_or("").to_string();
+        let lag_of = |raw: &str| {
+            head(raw)
+                .lines()
+                .find_map(|l| l.strip_prefix("X-Btx-Blocks-Behind: "))
+                .map(str::to_string)
+        };
+        let get = |p: String| {
+            let addr = s.addr;
+            async move { ask(addr, &format!("GET {p} HTTP/1.1\r\n\r\n")).await }
+        };
+        node.with(|st| st.peers_ahead = 6);
+        let r = get(format!("/tx/{t0}/outspend/7")).await;
+        assert!(
+            r.starts_with("HTTP/1.1 200") && r.ends_with(UNSPENT_JSON),
+            "{r}"
+        );
+        assert_eq!(lag_of(&r).as_deref(), Some("6"), "{}", head(&r));
+        let r = get(format!("/tx/{t0}/status")).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert_eq!(
+            lag_of(&r).as_deref(),
+            Some("6"),
+            "a confirmed answer: {}",
+            head(&r)
+        );
+        node.with(|st| st.peers_ahead = 7);
+        let r = get(format!("/tx/{t0}/outspend/7")).await;
+        assert!(
+            r.starts_with("HTTP/1.1 503") && r.ends_with(NODE_BEHIND),
+            "{r}"
+        );
+        assert_eq!(lag_of(&r).as_deref(), Some("7"), "{}", head(&r));
+        // The hash routes are not swap routes and carry no such header.
+        let r = get("/block-height/288859".into()).await;
+        assert_eq!(lag_of(&r), None, "{}", head(&r));
+        // Peers that have shown nothing: no header, rather than "0".
+        node.with(|st| st.peers_blind = true);
+        let r = get(format!("/tx/{t0}/status")).await;
+        assert_eq!(lag_of(&r), None, "{}", head(&r));
     }
 
     /// The tip-time rules, including every way of not knowing.
