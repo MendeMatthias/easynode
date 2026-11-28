@@ -222,7 +222,9 @@ and point the tunnel there:
 
 ```ini
 # btx-esplora-front.service
+Environment=BTX_ESPLORA_HOST=:3080
 Environment="BTX_ESPLORA_BIND=bind unix//home/btx/.local/run/btx-front/front.sock|0600"
+Environment="BTX_ESPLORA_CORS_METHODS=GET, OPTIONS"
 ```
 
 ```yaml
@@ -230,18 +232,24 @@ Environment="BTX_ESPLORA_BIND=bind unix//home/btx/.local/run/btx-front/front.soc
 ingress:
   - hostname: <the public name>
     service: unix:/home/btx/.local/run/btx-front/front.sock
-    originRequest:
-      httpHostHeader: "127.0.0.1:3080"
   - service: http_status:404
 ```
+
+**The site address must be `:3080` (any Host) on a socket.** cloudflared does
+NOT apply `httpHostHeader` to a `unix:` origin: it sends the public name as
+`Host`, so a front left at `http://127.0.0.1:3080` matches nothing and answers
+every route `200` with an empty body, the symptom described above. Measured on
+witness-1 on 2026-11-28, the minute it moved to the socket; `:3080` fixed it.
+Any Host is safe here because only the tunnel can open the socket.
 
 `BTX_ESPLORA_BIND` is spliced into the site block as a whole line: unset, the
 front keeps Caddy's own choice of address, which is what the app's front uses.
 The directory holding the socket should be the tunnel user's and mode 0700;
 Caddy creates the socket itself with the mode after `|`. With only the socket
 bound, nothing listens on TCP 3080, so the LAN and every other local program
-reach the front only through the tunnel. Check it with
-`curl --unix-socket <socket> http://127.0.0.1:3080/blocks/tip/height`.
+reach the front only through the tunnel. Check it with the public name, as the
+tunnel sends it:
+`curl --unix-socket <socket> -H 'Host: <the public name>' http://x/blocks/tip/height`.
 
 **Why not loopback.** 0.9.2's first build trusted the header from all of
 loopback. Loopback is not one program: any local process, anything that relays
