@@ -217,7 +217,8 @@ const WRITE_TIMEOUT: Duration = if cfg!(test) {
 /// thousands of answers a second.
 ///
 /// A slot is held for as long as the node takes to answer (up to the RPC
-/// client's 60 s per call, five calls in a row for an outspend), and that is
+/// client's 60 s per call, up to seven calls in a row for an outspend: five
+/// for the answer, two for its freshness check), and that is
 /// deliberate. A per-answer deadline that answered 503 and freed the slot was
 /// written and withdrawn on 2026-11-28: dropping the call does not stop btxd
 /// working on it, so a node that is slow but alive would be sent eight new
@@ -1252,9 +1253,17 @@ async fn serve_one(
                     content_type = got.content_type;
                     // Every swap answer says how far the node trails its
                     // peers, so a wallet can hold it to a stricter rule.
+                    // Looked up only for an answer the node gave (200 or
+                    // 404). After a failure (500, or a 503 such as "the
+                    // mempool cannot be read") a node that has just failed
+                    // must not be asked twice more: on a hung btxd that would
+                    // double how long the slot is held (see MAX_INFLIGHT).
                     let behind = match got.behind {
                         Some(b) => Some(b),
-                        None => blocks_behind(rpc.as_ref()).await,
+                        None if matches!(got.status, 200 | 404) => {
+                            blocks_behind(rpc.as_ref()).await
+                        }
+                        None => None,
                     };
                     if let Some(b) = behind {
                         extra = format!("{BLOCKS_BEHIND_HEADER}: {b}\r\n");

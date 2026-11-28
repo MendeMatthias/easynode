@@ -15,7 +15,8 @@ root).
   "unspent". The trade, plainly: an "unspent" from a node up to n blocks
   behind can miss a spend in those blocks, or one still in a mempool it has
   not seen. Every swap answer now says how far behind the node is
-  (`X-Btx-Blocks-Behind`, exposed to browsers by the Esplora front), so a
+  (`X-Btx-Blocks-Behind`, which the `deploy/esplora` front exposes to
+  browsers), so a
   wallet can hold it to a stricter rule; and a wallet must take "unspent" from
   its quorum of witnesses, never from one. Every other check is unchanged.
 

@@ -193,9 +193,15 @@ about 80 s a block of MatMul verification. With n blocks of slack an
 "unspent" can miss a spend confirmed in the last n blocks, or one in a mempool
 the node never saw. So every swap answer carries `X-Btx-Blocks-Behind: <k>`
 (the highest outbound peer's headers minus this node's tip, at least 0; left
-out when no outbound peer has shown any), exposed to browsers by the Esplora
+out when no outbound peer has shown any, or when the node could not be asked;
+not looked up after an answer the node failed), exposed to browsers by the
+Esplora
 front, and a wallet can require less. A wallet must take "unspent" from its
-quorum, never from one witness. witness-1 runs with `--max-blocks-behind 6`.
+quorum, never from one witness. The front in `deploy/esplora` exposes the
+header; a witness behind another front (witness-2, on the btxscan box's own
+Caddyfile) needs `Access-Control-Expose-Headers` added there before a browser
+can read it. witness-1 is deployed with `--max-blocks-behind 6`, set in its
+own systemd unit, not in this repository.
 
 The peer test exists because of what witness-1 did on 2026-11-28: its node sat
 8 to 12 blocks behind with `headers == blocks` and `is_stale` false, and it
