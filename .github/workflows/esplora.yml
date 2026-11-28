@@ -46,6 +46,9 @@ jobs:
       # and change the other" is not a mechanism. Stubs only: no node, no
       # chain, no network.
       - run: deploy/esplora/test-guardian.sh
+      # What install-systemd.sh plans, dry-run against stub binaries: above all
+      # that --tunnel-socket never takes over a shared directory.
+      - run: deploy/esplora/test-install-systemd.sh
       # Skips cleanly on a runner, which has no BTX node. It is here so the
       # script is exercised for syntax and its skip path, and so a change that
       # breaks it fails somewhere rather than nowhere.

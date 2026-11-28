@@ -215,11 +215,14 @@ front from the tunnel, so a limit keyed on `{remote_host}` is one bucket for
 the whole internet: one client sending fast enough puts every wallet's fork
 check into 429. Cloudflare names the real client in `Cf-Connecting-IP` (it sets
 the header and overwrites any value the caller sent), and the limits key on
-`{client_ip}`, which is that header **only for a request that arrived on a
-unix socket** (a `map` on `{remote_host}`, which is `@` there) and the
-connection's own address for
-everything else. Bind the front to a socket the tunnel's user alone can open,
-and point the tunnel there:
+`{btx_client}`, a `map` on `{remote_host}`: that header **only for a request
+that arrived on a unix socket** (whose `{remote_host}` is `@`), and the
+connection's own address for everything else. Caddy's own `{client_ip}` is
+always the connection's address here; a log or limit added on it gets the
+tunnel's single bucket. Bind the front to a socket the tunnel's user alone can
+open, in a directory of its own (`install-systemd.sh --tunnel-socket` refuses
+/, /run, /tmp and home directories, and leaves /run/<name>/ to systemd), and
+point the tunnel there:
 
 ```ini
 # btx-esplora-front.service

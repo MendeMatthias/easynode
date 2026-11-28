@@ -89,7 +89,50 @@ if [ -n "$TUNNEL_SOCKET" ]; then
   esac
   case "$TUNNEL_SOCKET" in
     *[!a-zA-Z0-9/._-]*) echo "--tunnel-socket must be a plain path (no spaces or |): $TUNNEL_SOCKET" >&2; exit 2 ;;
+    */./*|*/../*|*/.|*/..) echo "--tunnel-socket must not contain . or .. : $TUNNEL_SOCKET" >&2; exit 2 ;;
   esac
+  # THE SOCKET GETS A DIRECTORY OF ITS OWN, and this script never changes the
+  # owner or mode of a directory that already exists. A socket placed directly
+  # in /run, /tmp or a home directory would otherwise have that directory
+  # chowned to the service user and made 0700, which breaks every other
+  # program that uses it; and a directory under /run is gone after a reboot.
+  SOCK_DIR="$(dirname "$TUNNEL_SOCKET")"
+  SVC_HOME="$(getent passwd "$SVC_USER" | cut -d: -f6)"
+  SVC_GROUP="$(id -gn "$SVC_USER" 2>/dev/null || true)"
+  RUNTIME_DIR=""
+  case "$SOCK_DIR" in
+    /|/run|/var/run|/tmp|/var/tmp|/home|/root|/etc|/usr|/var|/opt|/srv|"$SVC_HOME")
+      echo "--tunnel-socket must be in a directory of its own, not directly in $SOCK_DIR" >&2
+      echo "       (for example /run/btx-front/front.sock): this script would otherwise" >&2
+      echo "       have to change who owns $SOCK_DIR." >&2
+      exit 2 ;;
+    /run/*/*|/var/run/*)
+      echo "--tunnel-socket under /run must be /run/<name>/<socket>, one level deep," >&2
+      echo "       which systemd recreates at every start (RuntimeDirectory=): $TUNNEL_SOCKET" >&2
+      exit 2 ;;
+    /run/*)
+      # systemd creates /run/<name> owned by the service user, mode 0700, at
+      # every start: it survives reboots, and nothing here creates it.
+      RUNTIME_DIR="${SOCK_DIR#/run/}" ;;
+    *)
+      if [ -e "$SOCK_DIR" ]; then
+        # Used as it is, never changed. It must already be the service
+        # user's own and closed to everyone else, or the socket's 0600 is
+        # not the only thing deciding who can name a client.
+        owner="$(stat -c '%U' "$SOCK_DIR")"; mode="$(stat -c '%a' "$SOCK_DIR")"
+        if [ ! -d "$SOCK_DIR" ] || [ "$owner" != "$SVC_USER" ] || [ "${mode: -2}" != "00" ]; then
+          echo "--tunnel-socket's directory $SOCK_DIR exists but is not $SVC_USER's own" >&2
+          echo "       directory closed to others (owner $owner, mode $mode). This script will" >&2
+          echo "       not change it: pick a new directory, or fix it yourself." >&2
+          exit 2
+        fi
+      elif [ ! -d "$(dirname "$SOCK_DIR")" ]; then
+        echo "--tunnel-socket: $(dirname "$SOCK_DIR") does not exist; this script creates" >&2
+        echo "       only the socket's own directory, not a chain of parents." >&2
+        exit 2
+      fi ;;
+  esac
+  [ -n "$SVC_GROUP" ] || { echo "--tunnel-socket: $SVC_USER has no group" >&2; exit 2; }
 fi
 
 say() { printf '  %s\n' "$*"; }
@@ -210,6 +253,11 @@ if [ -n "$TUNNEL_SOCKET" ]; then
   SITE=":3080"
   BIND_LINE="bind unix/$TUNNEL_SOCKET|0600"
   LISTEN_NOTE="# Only the unix socket $TUNNEL_SOCKET, which the tunnel alone uses."
+  if [ -n "$RUNTIME_DIR" ]; then
+    LISTEN_NOTE="$LISTEN_NOTE
+RuntimeDirectory=$RUNTIME_DIR
+RuntimeDirectoryMode=0700"
+  fi
 else
   SITE="$HOST"
   BIND_LINE=""
@@ -261,7 +309,11 @@ echo
 echo "── install ──"
 run install -m 0755 "$HERE/btx-staleness-check.sh" /usr/local/bin/btx-staleness-check.sh
 run install -D -m 0644 "$HERE/Caddyfile.template" "$CADDYFILE"
-[ -n "$TUNNEL_SOCKET" ] && run install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$(dirname "$TUNNEL_SOCKET")"
+# Only a socket directory that does not exist yet, and never one under /run
+# (systemd makes that one). An existing directory is used as it is.
+if [ -n "$TUNNEL_SOCKET" ] && [ -z "$RUNTIME_DIR" ] && [ ! -e "$SOCK_DIR" ]; then
+  run install -d -m 0700 -o "$SVC_USER" -g "$SVC_GROUP" "$SOCK_DIR"
+fi
 run install -m 0644 "$WORK/$BACKEND_UNIT" "/etc/systemd/system/$BACKEND_UNIT"
 run install -m 0644 "$WORK/btx-esplora-front.service" /etc/systemd/system/btx-esplora-front.service
 run install -m 0644 "$HERE/btx-staleness.service" /etc/systemd/system/btx-staleness.service
