@@ -205,36 +205,75 @@ Cloudflare tunnel the fix belongs in its ingress, not in this Caddyfile:
 ```yaml
 ingress:
   - hostname: <the public name>
-    service: http://127.0.0.1:3080
+    service: http://127.0.0.1:3080     # or unix:<socket>, see below
     originRequest:
       httpHostHeader: "127.0.0.1:3080"
 ```
 
-**Behind a tunnel every client is 127.0.0.1, unless the front reads the
-header.** cloudflared reaches Caddy from loopback, so a limit keyed on
-`{remote_host}` is one bucket for the whole internet: one client sending 200
-requests in 10 s puts every wallet's fork check into 429. The front therefore
-trusts loopback to name the client in `Cf-Connecting-IP` (Cloudflare sets it
-and overwrites any value the caller sent) and keys both limits on
-`{client_ip}`. A request from anywhere else is keyed on its own address, header
-or not. `X-Forwarded-For` is never used to pick the bucket, because a caller
-controls its front; with loopback trusted, Caddy does pass a loopback caller's
-forwarding headers on to electrs and btxd REST, which read none of them.
+**Behind a tunnel, point the tunnel at a unix socket.** cloudflared reaches the
+front from the tunnel, so a limit keyed on `{remote_host}` is one bucket for
+the whole internet: one client sending fast enough puts every wallet's fork
+check into 429. Cloudflare names the real client in `Cf-Connecting-IP` (it sets
+the header and overwrites any value the caller sent), and the limits key on
+`{client_ip}`, which is that header **only for a request that arrived on a
+unix socket** (`trusted_proxies_unix`) and the connection's own address for
+everything else. Bind the front to a socket the tunnel's user alone can open,
+and point the tunnel there:
 
-**So only the tunnel may relay outside traffic to the front over loopback.**
-Anything else that does (an `ssh -R`, a second tunnel, a `netsh portproxy` or
-other port forward aimed at 127.0.0.1) lets its callers name any
-`Cf-Connecting-IP` and get a fresh bucket per request, which is no limit at
-all. That is not a new opening for local processes: anything on the box can
-already reach the witness or electrs directly, past this front. `test-front.sh` checks that a second client named in the header still
-gets through when loopback's bucket is empty, and is throttled in its own turn.
-It does not check that a non-loopback caller is denied the header: that needs
-a second local address, so it rests on Caddy's `trusted_proxies` (only
-loopback is listed). A tunnel other than Cloudflare's needs its own header
-added to `client_ip_headers`. An IPv6 client can change address within its
-/64 and get a fresh bucket each time; this is still far better than one bucket
-for everyone, and a Cloudflare rate-limiting rule at the edge covers it if it is
-ever abused.
+```ini
+# btx-esplora-front.service
+Environment="BTX_ESPLORA_BIND=bind unix//home/btx/.local/run/btx-front/front.sock|0600"
+```
+
+```yaml
+# cloudflared config.yml
+ingress:
+  - hostname: <the public name>
+    service: unix:/home/btx/.local/run/btx-front/front.sock
+    originRequest:
+      httpHostHeader: "127.0.0.1:3080"
+  - service: http_status:404
+```
+
+`BTX_ESPLORA_BIND` is spliced into the site block as a whole line: unset, the
+front keeps Caddy's own choice of address, which is what the app's front uses.
+The directory holding the socket should be the tunnel user's and mode 0700;
+Caddy creates the socket itself with the mode after `|`. With only the socket
+bound, nothing listens on TCP 3080, so the LAN and every other local program
+reach the front only through the tunnel. Check it with
+`curl --unix-socket <socket> http://127.0.0.1:3080/blocks/tip/height`.
+
+**Why not loopback.** 0.9.2's first build trusted the header from all of
+loopback. Loopback is not one program: any local process, anything that relays
+to it (an `ssh -R`, a `netsh portproxy`, a second tunnel, Tailscale) and, under
+WSL's mirrored networking, every Windows process on the machine could name a
+fresh client per request and have no limit at all. The app's own front never
+listens on a socket, so for it a header changes nothing.
+
+**Two limits, in this order.** Per client, `BTX_ESPLORA_CLIENT_EVENTS` in any
+`BTX_ESPLORA_CLIENT_WINDOW` (default 100 in 5 s, a wallet's whole burst when it
+scans addresses); then the whole front, `BTX_ESPLORA_MAX_RPS` (default 200) in
+any 1 s, which is what bounds the work behind it (a witness answer costs its
+node up to five RPCs). Per client first, so one client cannot spend the total
+for everyone else. The plugin keeps 24 bytes per allowed event per key until a
+sweep (every 2 s here) finds the key idle, so a client that changes address on
+every request (an IPv6 /64) costs about 2.4 KB for about 7 s, not the 5 KB for
+over a minute the previous 200-per-10 s limit with default sweeps did. Such a
+client also gets past the per-client limit and can spend the total for
+everyone, a global 429; a Cloudflare rate-limiting rule at the edge (per /64)
+is the answer to both, if that is ever abused. A witness behind the front
+accepts no POST: set `BTX_ESPLORA_CORS_METHODS="GET, OPTIONS"` there.
+
+**Updating a deployment behind a tunnel.** The unit `install-systemd.sh` writes
+reads this directory's `Caddyfile.template`, so a `git pull` changes the front
+at its next restart. From 0.9.2 a front left on TCP behind a tunnel keys every
+visitor on the tunnel's address, one client limit for the whole internet. Move
+it to the socket in the same step: create the socket's directory, set
+`BTX_ESPLORA_BIND` in the unit, point the tunnel's ingress at the socket,
+restart both. `trusted_proxies_unix` needs a current Caddy (`build-caddy.sh`
+builds the latest); an old one refuses the whole file. `test-front.sh` checks all of it: a header over TCP changes nothing, a
+header on the socket picks the bucket, the total refuses a burst from many
+clients, and the socket is mode 600.
 
 ## Changes made during the port
 

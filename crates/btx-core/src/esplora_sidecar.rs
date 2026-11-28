@@ -238,6 +238,19 @@ pub fn caddy_env(listen: &str, run_dir: &Path) -> Vec<(String, String)> {
         ("BTX_ESPLORA_RUN".into(), run_dir.display().to_string()),
         ("BTX_ESPLORA_ELECTRS".into(), ELECTRS_HTTP.to_string()),
         ("BTX_ESPLORA_BTXD_RPC".into(), BTXD_RPC.to_string()),
+        // The template also reads these, and Caddy would take them from the
+        // app's own environment if they were left out: a BTX_ESPLORA_BIND in
+        // the user's shell profile would rebind the front. The app's front
+        // binds where Caddy chooses, trusts no client-IP header (it never
+        // listens on a socket), and keeps the template's limits.
+        ("BTX_ESPLORA_BIND".into(), String::new()),
+        ("BTX_ESPLORA_MAX_RPS".into(), "200".into()),
+        ("BTX_ESPLORA_CLIENT_EVENTS".into(), "100".into()),
+        ("BTX_ESPLORA_CLIENT_WINDOW".into(), "5s".into()),
+        (
+            "BTX_ESPLORA_CORS_METHODS".into(),
+            "GET, POST, OPTIONS".into(),
+        ),
     ]
 }
 
@@ -654,9 +667,29 @@ mod tests {
                 "BTX_ESPLORA_HOST",
                 "BTX_ESPLORA_RUN",
                 "BTX_ESPLORA_ELECTRS",
-                "BTX_ESPLORA_BTXD_RPC"
+                "BTX_ESPLORA_BTXD_RPC",
+                "BTX_ESPLORA_BIND",
+                "BTX_ESPLORA_MAX_RPS",
+                "BTX_ESPLORA_CLIENT_EVENTS",
+                "BTX_ESPLORA_CLIENT_WINDOW",
+                "BTX_ESPLORA_CORS_METHODS"
             ]
         );
+        // Every `{$BTX_ESPLORA_…}` the template reads is set, so nothing comes
+        // from the environment the app happened to inherit.
+        for (i, _) in CADDYFILE_TEMPLATE.match_indices("{$BTX_ESPLORA_") {
+            let name: String = CADDYFILE_TEMPLATE[i + 2..]
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || *c == '_')
+                .collect();
+            if name == "BTX_ESPLORA_ADMIN" {
+                continue; // defaults to off; an operator's choice on purpose
+            }
+            assert!(
+                names.contains(&name.as_str()),
+                "the app does not set {name}"
+            );
+        }
         // One constant decides where electrs listens; the flag we pass electrs
         // and the address we hand the front must never drift apart.
         let by_name = |k: &str| {

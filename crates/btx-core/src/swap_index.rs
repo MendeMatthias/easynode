@@ -70,6 +70,37 @@ pub const DEFAULT_WINDOW: u32 = 100_000;
 /// fit, and the "funding is in the window" rule would rarely apply.
 pub const MIN_WINDOW: u32 = 144;
 
+/// The largest window accepted. Above the whole chain's height (291,000 at
+/// the end of 2026) it only means "everything the node holds"; past that a
+/// number is a typo, and `MAX_INDEX_ENTRIES` bounds the memory either way.
+pub const MAX_WINDOW: u32 = 1_000_000;
+
+/// The most transactions plus spent outpoints the index holds, whatever the
+/// window says.
+///
+/// The window is a count of BLOCKS, and nothing bounds what a block holds: the
+/// same 100,000 blocks that came to 110,009 transactions and 234,473 spends
+/// (~52 MiB, mainnet 2026-11-28, about 160 bytes an entry) would be gigabytes
+/// in a stretch of full blocks, inside a machine that also signs. Past this
+/// many entries the index drops its OLDEST blocks, exactly as the window does:
+/// what falls out is answered "not known to this witness" (404), an
+/// abstention, never a wrong answer, because a spend is never older than the
+/// output it spends (see `IndexState::trim`). 1.5 million is about 240 MiB,
+/// over four times today's chain.
+pub const MAX_INDEX_ENTRIES: usize = 1_500_000;
+
+/// A window as `--swap-window` takes it, in its one spelling: decimal digits
+/// only (no sign, no space, no leading zero), from `MIN_WINDOW` to
+/// `MAX_WINDOW`. `str::parse` alone also takes "+500", and a typo must be an
+/// error rather than a window nobody meant.
+pub fn parse_window(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 7 || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = s.parse().ok()?;
+    (MIN_WINDOW..=MAX_WINDOW).contains(&n).then_some(n)
+}
+
 /// How often the index asks the node whether its tip moved, when nothing else
 /// wakes it. One `getblockheader` call per poll.
 pub const POLL: Duration = Duration::from_secs(2);
@@ -334,6 +365,8 @@ pub struct IndexState {
     /// index). The spender's txid is read from the block's txids rather than
     /// stored again: on mainnet this map is the largest thing here.
     spends: HashMap<(Id, u32), (u32, u32, u32)>,
+    /// Set when `MAX_INDEX_ENTRIES`, not the window, last decided the bottom.
+    capped: bool,
 }
 
 /// Counts for logs and for the measurements in the PR.
@@ -480,13 +513,23 @@ impl IndexState {
         Some(e.hash)
     }
 
-    /// Drop blocks from the bottom until at most `window` remain. Safe for the
-    /// "funding is in the window" rule: a spend is never in an earlier block
-    /// than the output it spends (the same block, or a later one), so
-    /// trimming from below never keeps a funding transaction while dropping
-    /// its spend.
-    pub fn trim(&mut self, window: u32) {
-        while self.blocks.len() > window as usize {
+    /// Drop blocks from the bottom until at most `window` remain and the
+    /// entries (transactions plus spent outpoints) are at most `max_entries`,
+    /// keeping at least the tip block. Safe for the "funding is in the window"
+    /// rule: a spend is never in an earlier block than the output it spends
+    /// (the same block, or a later one), so trimming from below never keeps a
+    /// funding transaction while dropping its spend.
+    pub fn trim(&mut self, window: u32, max_entries: usize) {
+        loop {
+            let over_window = self.blocks.len() > window as usize;
+            let over_entries =
+                self.blocks.len() > 1 && self.txs.len() + self.spends.len() > max_entries;
+            if !over_window && !over_entries {
+                break;
+            }
+            if !over_window {
+                self.capped = true;
+            }
             let h = self.bottom;
             if let Some(e) = self.blocks.pop_front() {
                 self.forget(h, &e);
@@ -565,6 +608,8 @@ pub enum SyncOutcome {
 pub struct SwapIndex {
     pub state: tokio::sync::RwLock<IndexState>,
     pub window: u32,
+    /// See `MAX_INDEX_ENTRIES`; lower only in tests.
+    pub max_entries: usize,
     /// Woken by a request that found the index behind the node, so it need
     /// not wait for the next poll.
     pub wake: tokio::sync::Notify,
@@ -576,9 +621,10 @@ fn is_pruned(e: &AppError) -> bool {
     matches!(e, AppError::Rpc { message, .. } if message.contains("pruned"))
 }
 
-/// Every RPC the index makes takes one permit from the server's in-flight
-/// bound first, so the index and the requests together never hold more than
-/// `MAX_INFLIGHT` calls open against the node.
+/// Every RPC the index makes takes one permit from the gate the server gives
+/// it first (its own share of the witness's `MAX_INFLIGHT`), so the index and
+/// the requests together never hold more than that many calls open against
+/// the node, and neither can take the other's share.
 async fn call(
     rpc: &dyn Rpc,
     gate: &tokio::sync::Semaphore,
@@ -596,9 +642,47 @@ impl SwapIndex {
     pub fn new(window: u32) -> Self {
         Self {
             state: tokio::sync::RwLock::new(IndexState::default()),
-            window: window.max(MIN_WINDOW),
+            window: window.clamp(MIN_WINDOW, MAX_WINDOW),
+            max_entries: MAX_INDEX_ENTRIES,
             wake: tokio::sync::Notify::new(),
         }
+    }
+
+    /// The base height of a UTXO snapshot the node loaded and has not yet
+    /// validated in the background, if there is one.
+    ///
+    /// Such a node holds the blocks above the snapshot's base, and below it
+    /// only what the background chainstate has downloaded so far, from
+    /// genesis up. A window reaching below the base asks for blocks it does
+    /// not have ("Block not available (not fully downloaded)"), and the build
+    /// would fail on the first of them every six seconds until background
+    /// validation ended, hours later, while every route answered 503. `None`
+    /// for a node without the call or without a snapshot.
+    async fn unvalidated_snapshot_base(
+        &self,
+        rpc: &dyn Rpc,
+        gate: &tokio::sync::Semaphore,
+    ) -> AppResult<Option<u64>> {
+        let cs = match call(rpc, gate, "getchainstates", json!([])).await {
+            Ok(v) => v,
+            Err(AppError::Rpc { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let base = cs
+            .get("chainstates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            // The snapshot's chainstate, while unvalidated. The background
+            // one (no snapshot hash) reports itself validated, and once the
+            // background work is done the snapshot's is the only one left
+            // and reports validated too.
+            .filter(|c| c.get("validated").and_then(Value::as_bool) == Some(false))
+            .find_map(|c| c.get("snapshot_blockhash").and_then(Value::as_str))
+            .map(str::to_string);
+        let Some(base) = base else { return Ok(None) };
+        let hdr = call(rpc, gate, "getblockheader", json!([base, true])).await?;
+        Ok(hdr.get("height").and_then(Value::as_u64))
     }
 
     async fn fetch(
@@ -655,11 +739,17 @@ impl SwapIndex {
             .and_then(Value::as_u64)
             .ok_or_else(|| AppError::Decode("getblockchaininfo without 'blocks'".into()))?;
         let pruned = info.get("pruned").and_then(Value::as_bool).unwrap_or(false);
-        let lowest = if pruned {
+        let mut lowest = if pruned {
             info.get("pruneheight").and_then(Value::as_u64).unwrap_or(0)
         } else {
             0
         };
+        if let Some(base) = self.unvalidated_snapshot_base(rpc, gate).await? {
+            eprintln!(
+                "[witness] swap index: the node runs from a snapshot at {base} not yet validated; reading only above it"
+            );
+            lowest = lowest.max(base + 1);
+        }
         let mut height = lowest.max((tip + 1).saturating_sub(self.window as u64));
         let started = std::time::Instant::now();
         eprintln!(
@@ -687,7 +777,11 @@ impl SwapIndex {
         loop {
             {
                 let mut s = self.state.write().await;
-                if s.connect(&next).is_err() {
+                let connected = s.connect(&next);
+                // Through the build, not only at its end: the entry cap must
+                // bound the peak, not just what is kept.
+                s.trim(self.window, self.max_entries);
+                if connected.is_err() {
                     // Not reached by a reorg in practice: a block fetched by
                     // its parent's `nextblockhash` names that parent. A reorg
                     // under the scan instead ends it on a block with no next,
@@ -739,19 +833,25 @@ impl SwapIndex {
         // node still says so. The next sync step asks, disconnects a block a
         // reorg left behind, and marks the index ready at the active tip.
         let mut s = self.state.write().await;
-        s.trim(self.window);
+        s.trim(self.window, self.max_entries);
         let st = s.stats();
+        let capped = s.capped;
         drop(s);
         release_free_memory();
         eprintln!(
-            "[witness] swap index read: {} blocks ({}..{}), {} txs, {} spent outpoints, ~{:.1} MiB, in {:.1}s",
+            "[witness] swap index read: {} blocks ({}..{}), {} txs, {} spent outpoints, ~{:.1} MiB, in {:.1}s{}",
             st.blocks,
             st.bottom,
             st.tip,
             st.txs,
             st.spends,
             st.approx_bytes as f64 / 1048576.0,
-            started.elapsed().as_secs_f64()
+            started.elapsed().as_secs_f64(),
+            if capped {
+                format!("; capped at {} entries, older blocks are not held", self.max_entries)
+            } else {
+                String::new()
+            }
         );
         Ok(())
     }
@@ -858,7 +958,7 @@ impl SwapIndex {
                     // Raced with a reorg; the next step re-checks the tip.
                     return Ok(SyncOutcome::Moved);
                 }
-                s.trim(self.window);
+                s.trim(self.window, self.max_entries);
             }
             want += 1;
             match b.next {
@@ -976,6 +1076,30 @@ mod tests {
     }
 
     #[test]
+    fn a_window_has_exactly_one_spelling() {
+        assert_eq!(parse_window("100000"), Some(100_000));
+        assert_eq!(parse_window("144"), Some(MIN_WINDOW));
+        assert_eq!(parse_window("1000000"), Some(MAX_WINDOW));
+        for bad in [
+            "",
+            "+500",
+            "-500",
+            " 500",
+            "500 ",
+            "0500",
+            "0",
+            "143",
+            "1000001",
+            "99999999999",
+            "1e5",
+            "1_000",
+            "５００",
+        ] {
+            assert_eq!(parse_window(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn connect_disconnect_and_trim_leave_nothing_behind() {
         let mut s = IndexState::default();
         let b1 = block(10, id(101), Some(id(100)), vec![coinbase(id(1))]);
@@ -1006,7 +1130,7 @@ mod tests {
         assert_eq!(s.tx(&id(1)).unwrap().height, 10);
         // Trim from below.
         s.connect(&b2).unwrap();
-        s.trim(1);
+        s.trim(1, usize::MAX);
         assert_eq!(s.bottom(), Some(11));
         assert_eq!(s.tx(&id(1)), None);
         assert!(
@@ -1015,6 +1139,42 @@ mod tests {
         );
         let st = s.stats();
         assert_eq!((st.blocks, st.txs, st.spends), (1, 2, 2));
+    }
+
+    /// The window is a count of blocks and says nothing about their size. The
+    /// entry cap drops the oldest blocks once transactions plus spends pass
+    /// it, keeps the window contiguous to the tip, and never drops the tip.
+    #[test]
+    fn the_entry_cap_drops_the_oldest_blocks_whatever_the_window() {
+        let mut s = IndexState::default();
+        let mut prev = Some(id(99));
+        for h in 0..5u8 {
+            // Two transactions, one spending an output of the block before.
+            let spend = ParsedTx {
+                txid: id(10 + h),
+                spends: vec![(0, id(h.wrapping_sub(1).wrapping_add(10)), 0)],
+            };
+            let b = block(
+                u32::from(h),
+                id(200 + h),
+                prev,
+                vec![coinbase(id(50 + h)), spend],
+            );
+            prev = Some(b.hash);
+            s.connect(&b).unwrap();
+            s.trim(1000, 7);
+        }
+        // Three entries a block: a cap of 7 holds two blocks, never three.
+        let st = s.stats();
+        assert_eq!((st.bottom, st.tip, st.blocks), (3, 4, 2));
+        assert!(st.txs + st.spends <= 7, "{st:?}");
+        assert!(s.capped);
+        assert_eq!(s.tx(&id(52)), None, "an old block's tx is no longer held");
+        assert!(s.tx(&id(14)).is_some());
+        // A single block over the cap is still kept: the tip is never dropped.
+        s.trim(1000, 1);
+        assert_eq!(s.stats().blocks, 1);
+        assert_eq!(s.tip(), Some((4, id(204))));
     }
 
     #[test]

@@ -19,16 +19,48 @@ stays BTX v0.34.16; nothing changes for a node that only syncs or signs.
   opened to other machines (Settings: witness address `0.0.0.0` or any other
   address that is not this machine only) now answers
   `/tx/<txid>/status`, `/hex`, `/merkle-proof`, `/outspend/<vout>` and
-  `/block/<hash>/header`, byte for byte as Esplora (electrs) does, so any
-  easyNode can be one of those servers. A pruned node can do it too: it
-  answers from the blocks it still holds, and says "not found" (404) or "not
-  ready yet" (503) for anything else instead of guessing. On the default
-  loopback address nothing changes and no index is built.
-- **Behind a Cloudflare tunnel each visitor has its own rate limit.** The
-  public front (`deploy/esplora`) used to count the whole internet as one
-  client when it sat behind a tunnel; it now limits each client separately.
+  `/block/<hash>/header` in Esplora's (electrs') formats. Where it cannot be
+  sure it says so rather than copy electrs: an unknown transaction is "not
+  found" (404) where electrs says `{"confirmed":false}`, an output it cannot
+  place (including one past the last output of a transaction it does not
+  hold in its window) is 404 where electrs says `{"spent":false}`, uppercase
+  ids are refused, and only GET is served (HEAD is 404). Of electrs' other
+  routes it answers only `/blocks/tip/height` and `/block-height/<h>`
+  (`/blocks/tip/hash` is 404). A pruned node can do it too: it answers from the blocks it still
+  holds, and says "not found" (404) or "not ready yet" (503) for anything
+  else instead of guessing. On the default loopback address nothing changes
+  and no index is built.
+- **What this does not do on its own.** Swap wallets ask the servers on
+  their own built-in list, and a wallet in a browser needs HTTPS and CORS,
+  which the app's public witness address does not provide. To serve wallets,
+  put the Esplora front (`deploy/esplora`) and a public name in front of it,
+  as witness-1.easybtx.com does.
+- **"Unspent" and "not confirmed" only from a node that is keeping up.** The
+  node's newest block must be under 30 minutes old, at least one outbound
+  peer must have shown it headers up to its tip, and none more than one block
+  past it; otherwise those answers are 503. Found live: witness-1's node sat
+  8-12 blocks behind while believing it was caught up, and answered
+  `{"spent":false}` for an output already spent in the network's mempool; its
+  peers' headers showed the lag the node could not see.
+- **The Esplora front limits each client, and the whole front.** This is the
+  front `deploy/esplora` installs and the app's Esplora mode runs. Each
+  client may make 100 requests in any 5 seconds (it was 200 per 10), and the
+  whole front 200 a second (`BTX_ESPLORA_MAX_RPS`). Behind a Cloudflare tunnel
+  the front tells clients apart by Cloudflare's header, trusted only on a unix
+  socket the tunnel connects to (`BTX_ESPLORA_BIND`), never over TCP. **A
+  deployment behind a tunnel must move to the socket when it updates** (see
+  `deploy/esplora/README.md`): left on TCP, every visitor shares one client
+  limit. The guardian's `fresh` now also needs an independent tip
+  (api.btxscan.io or Byron Bay) no more than 3 blocks above the node, since
+  the census it relies on can itself lag.
+- **Idle or slow-reading connections hold no node slot**: a slot is taken
+  once a request has arrived and given back before the answer is written,
+  and writing has its own deadline. The swap index keeps a node connection
+  of its own, so a flood of requests cannot stop it following the chain.
 - **The swap index rebuilds itself when a block it needs was pruned** once
-  the node has really pruned past it, so it cannot loop.
+  the node has really pruned past it, so it cannot loop. On a node started
+  from a snapshot it starts above the snapshot, and it never holds more than
+  1.5 million entries (about 240 MiB), dropping its oldest blocks first.
 
 
 ## [0.9.1] - 2026-11-27 · linux + windows (no mac build; the mac stays on the version it has)

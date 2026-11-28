@@ -20,6 +20,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 GUARD="$HERE/btx-staleness-check.sh"
 LOCAL_PORT="${LOCAL_PORT:-13100}"
 CENSUS_PORT="${CENSUS_PORT:-13101}"
+REF_PORT="${REF_PORT:-13102}"
 
 WORK="$(mktemp -d)"
 RUN="$WORK/run"
@@ -36,7 +37,7 @@ pass=0; fail=0
 ok()  { printf '  \033[32mPASS\033[0m  %s\n' "$*"; pass=$((pass+1)); }
 bad() { printf '  \033[31mFAIL\033[0m  %s\n' "$*"; fail=$((fail+1)); }
 
-for port in "$LOCAL_PORT" "$CENSUS_PORT"; do
+for port in "$LOCAL_PORT" "$CENSUS_PORT" "$REF_PORT"; do
   if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     exec 3<&- 2>/dev/null
     echo "SKIP: 127.0.0.1:$port is in use; set LOCAL_PORT/CENSUS_PORT to free ones."
@@ -57,6 +58,13 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if KIND == "census":
             body, code = open(os.path.join(WORK, "census.json"), "rb").read(), 200
+        elif KIND == "ref":
+            # An independent explorer's tip: `reftip` when a case sets one,
+            # otherwise it agrees with the local tip.
+            f = os.path.join(WORK, "reftip")
+            if not os.path.exists(f):
+                f = os.path.join(WORK, "tip")
+            body, code = open(f, "rb").read().strip(), 200
         elif self.path == "/blocks/tip/height":
             body, code = open(os.path.join(WORK, "tip"), "rb").read().strip(), 200
         elif self.path.startswith("/block-height/"):
@@ -99,6 +107,7 @@ run_guard() {
   BTX_ESPLORA_RUN="$RUN" \
   BTX_LOCAL_ESPLORA="http://127.0.0.1:$LOCAL_PORT" \
   BTX_CENSUS_URL="http://127.0.0.1:$CENSUS_PORT/api/nodes" \
+  BTX_TIP_REFS="${TIP_REFS_OVERRIDE:-http://127.0.0.1:$REF_PORT}" \
     bash "$GUARD" 2>/dev/null
 }
 marker() {
@@ -125,6 +134,7 @@ expect() {
 
 python3 "$WORK/stub.py" "$WORK" "$LOCAL_PORT" local & pids+=($!)
 python3 "$WORK/stub.py" "$WORK" "$CENSUS_PORT" census & pids+=($!)
+python3 "$WORK/stub.py" "$WORK" "$REF_PORT" ref & pids+=($!)
 printf '211416' > "$WORK/tip"
 write_census "$(now)"
 for _ in $(seq 1 40); do
@@ -155,6 +165,18 @@ printf '211398' > "$WORK/tip"
 expect "six blocks behind the heaviest tip" stale btx-stale "why=behind-on-heaviest-chain"
 printf '211402' > "$WORK/tip"
 expect "two blocks behind is within tolerance" fresh btx-fresh "why=settled-block-matches"
+
+echo
+echo "── a census that lags is checked against an independent tip ──"
+# 2026-11-28: the census itself stood ~19 blocks behind the network, and the
+# guardian said fresh for an endpoint 9-10 behind. On the census alone this
+# endpoint (211402, two below the census tip) is fresh, as above.
+printf '211412' > "$WORK/reftip"
+expect "an explorer ten blocks ahead withholds fresh" unverified btx-unverified "why=reference-ahead reference=211412"
+printf '211405' > "$WORK/reftip"
+expect "an explorer three ahead is within tolerance" fresh btx-fresh "reference=211405"
+rm -f "$WORK/reftip"
+TIP_REFS_OVERRIDE="http://127.0.0.1:1" expect "no explorer answers: no cross-check, no fresh" unverified btx-unverified "why=no-reference-tip"
 
 echo
 echo "── no witness never clears anything ──"

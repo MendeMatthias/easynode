@@ -19,6 +19,20 @@
 #                        <datadir>/esplora/run because it does not run as root.
 #     BTX_ESPLORA_ELECTRS   the electrs REST address. Default 127.0.0.1:3000.
 #     BTX_ESPLORA_BTXD_RPC  btxd's REST+RPC address. Default 127.0.0.1:19334.
+#     BTX_ESPLORA_BIND   empty (the default), or ONE WHOLE `bind` line for a
+#                        front behind a tunnel, such as
+#                          bind unix//home/btx/.local/run/btx-front/front.sock|0600
+#                        It is spliced in as a line, not as an argument: an
+#                        empty `bind` is an error, and the app's front must
+#                        keep Caddy's own choice of address. See "WHO THE
+#                        CLIENT IS" below for why a tunnel wants a socket.
+#     BTX_ESPLORA_MAX_RPS   requests per second the whole front admits, all
+#                        clients together. Default 200.
+#     BTX_ESPLORA_CLIENT_EVENTS / BTX_ESPLORA_CLIENT_WINDOW   what one client
+#                        may send: default 100 requests in any 5s.
+#     BTX_ESPLORA_CORS_METHODS   what the CORS headers advertise. Default
+#                        "GET, POST, OPTIONS" (electrs accepts POST /tx); a
+#                        witness accepts no POST and sets "GET, OPTIONS".
 #
 #     BTX_ESPLORA_HOST=esplora-1.example.com caddy run --config Caddyfile.template --adapter caddyfile
 #
@@ -69,24 +83,31 @@
 	order rate_limit before handle
 
 	# WHO THE CLIENT IS, for the rate limits below. Behind a Cloudflare tunnel
-	# (witness-1.easybtx.com) every request reaches Caddy from cloudflared on
-	# loopback, so `{remote_host}` is 127.0.0.1 for the whole internet: the
-	# per-IP limit became ONE shared bucket, and a single client sending 200
-	# requests in 10 s pushed every wallet's fork check into 429.
+	# every request reaches Caddy from cloudflared, so `{remote_host}` is the
+	# tunnel for the whole internet: one bucket, and a single client sending
+	# requests fast enough pushed every wallet's fork check into 429.
 	#
-	# So a request from loopback may name its client in Cf-Connecting-IP, the
-	# header Cloudflare sets itself (overwriting any the caller sent), and the
-	# limits key on `{client_ip}`. Only loopback is trusted: a request from
-	# anywhere else that carries the header is keyed on its own address as
-	# before, so the header cannot be used to dodge the limit. X-Forwarded-For
-	# is deliberately NOT read: a caller can put anything at its front, and
-	# Cloudflare only appends.
+	# Cloudflare names the real client in Cf-Connecting-IP (it sets the header
+	# itself and overwrites any value the caller sent), and the limits key on
+	# `{client_ip}`, which is that header ONLY for a request that arrived on a
+	# unix socket, and the connection's own address for everything else.
 	#
-	# Where nothing on loopback sets the header (the app's own front, a box
-	# exposed directly) `{client_ip}` is `{remote_host}` and nothing changes.
-	# Checked by deploy/esplora/test-front.sh.
+	# Not loopback, which 0.9.2's first build trusted: loopback is not one
+	# program. Every local process can connect there, and so can anything that
+	# relays to it (an ssh -R, a netsh portproxy, a second tunnel, Tailscale),
+	# and under WSL's mirrored networking every Windows process on the machine.
+	# Each of them could name a fresh client per request and have no limit at
+	# all. A socket is reachable only through the filesystem, so its mode (0600:
+	# the user the front and the tunnel run as) decides who may name a client.
+	# A deployment behind a tunnel therefore binds the front to a socket
+	# (BTX_ESPLORA_BIND) and points the tunnel at it; see README.md.
+	#
+	# The app's own front never listens on a socket, so for it `{client_ip}` is
+	# always `{remote_host}` and a header changes nothing. X-Forwarded-For is
+	# never read: a caller can put anything at its front, and Cloudflare only
+	# appends. Checked by deploy/esplora/test-front.sh, both ways.
 	servers {
-		trusted_proxies static 127.0.0.1/8 ::1
+		trusted_proxies_unix
 		client_ip_headers Cf-Connecting-IP
 	}
 }
@@ -100,12 +121,12 @@
 	@options method OPTIONS
 	handle @options {
 		header Access-Control-Allow-Origin "*"
-		header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+		header Access-Control-Allow-Methods "{$BTX_ESPLORA_CORS_METHODS:GET, POST, OPTIONS}"
 		header Access-Control-Allow-Headers "Content-Type"
 		respond 204
 	}
 	header Access-Control-Allow-Origin "*"
-	header Access-Control-Allow-Methods "GET, POST, OPTIONS"
+	header Access-Control-Allow-Methods "{$BTX_ESPLORA_CORS_METHODS:GET, POST, OPTIONS}"
 	header -Server
 	header X-Content-Type-Options "nosniff"
 
@@ -123,6 +144,12 @@
 	# btxd's own REST interface returns the complete serialization, so exactly
 	# that one read-only path is exposed and nothing else.
 	#
+	# ⚠ It needs btxd started with -rest=1, and nothing in this repository
+	# starts btxd that way (the app does not, the witness deployments do not).
+	# Without it btxd answers this path 404 with an empty body, and so does
+	# this front: harmless, but not a service. An operator who wants it adds
+	# -rest=1 to btxd.
+	#
 	# SECURITY: btxd serves REST on the SAME port as JSON-RPC (19334). Only GET
 	# requests whose path starts with /rest/block/ are forwarded. RPC is POST to
 	# "/" and can never match this matcher, so the node's RPC stays unreachable
@@ -139,6 +166,7 @@
 				events 60
 				window 10s
 			}
+			sweep_interval 2s
 		}
 		header X-Btx-Source "btxd-rest"
 		reverse_proxy {$BTX_ESPLORA_BTXD_RPC:127.0.0.1:19334} {
@@ -149,12 +177,42 @@
 		}
 	}
 
+	# ── Rate limits: per client, then for the whole front ────────────────────
+	# MEMORY. The plugin keeps a ring buffer of `events` timestamps per key (24
+	# bytes each) until a sweep finds the key idle, every minute by default.
+	# Behind a tunnel a key is a client address, and an IPv6 client can change
+	# address within its /64 on every request: at 200 events and one-minute
+	# sweeps that was ~5 KB per request kept for over a minute, hundreds of MB
+	# to GBs on the machine that also runs the node. The default here, 100
+	# events over 5 s with a 2 s sweep, is ~2.4 KB kept for at most ~7 s: a
+	# ceiling of about 17 KB times the requests per second that reach this
+	# front, whoever sends them. 100 is still a wallet's whole burst when it
+	# scans addresses (tens of requests in under a second), which 20 a second
+	# was not.
+	#
+	# ORDER. Two `rate_limit` blocks run in the order written. Per client
+	# first, so one client cannot spend the total for everyone else; then the
+	# total, which is what bounds the work behind this front: a btx-witness
+	# answer costs the node up to five RPCs, and nothing else here caps how
+	# many clients ask at once. The total is also a lever: a client that rotates
+	# addresses (an IPv6 /64) gets past the per-client limit and can spend it
+	# for everyone, a global 429. A Cloudflare rate-limiting rule at the edge
+	# (per /64) is the answer to that, if it is ever abused.
 	rate_limit {
 		zone perip {
 			key {client_ip}
-			events 200
-			window 10s
+			events {$BTX_ESPLORA_CLIENT_EVENTS:100}
+			window {$BTX_ESPLORA_CLIENT_WINDOW:5s}
 		}
+		sweep_interval 2s
+	}
+	rate_limit {
+		zone total {
+			key static
+			events {$BTX_ESPLORA_MAX_RPS:200}
+			window 1s
+		}
+		sweep_interval 2s
 	}
 	request_body {
 		max_size 30MB
@@ -251,6 +309,7 @@
 }
 
 {$BTX_ESPLORA_HOST} {
+	{$BTX_ESPLORA_BIND}
 	import esplora_api
 }
 

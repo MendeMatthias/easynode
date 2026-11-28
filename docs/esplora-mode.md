@@ -93,8 +93,13 @@ operators**, with five GETs. Operators are counted, not hosts:
 `api.btxscan.io` and `witness-1.easybtx.com` are one operator.
 `esplora.btxbyronbay.com` (Jarek, its own index, not electrs) serves all five
 since 2026-11-28 and is the second. Every easyNode node that publishes its
-witness can now be a third, fourth, and so on, pruned or not, without the
-124 GiB archive or a GPU.
+witness can now answer the same five routes, pruned or not, without the
+124 GiB archive or a GPU. Answering is not the same as being asked: a swap
+wallet asks the servers on its own built-in list, and a wallet in a browser
+needs HTTPS and CORS, which the app's public witness address does not give.
+To be one of the servers wallets use, a node needs the Esplora front
+(`deploy/esplora`) and a public name in front of its witness, as
+`witness-1.easybtx.com` has, and then a place on the wallets' lists.
 
 | route | answer | content type | how the client checks it |
 |---|---|---|---|
@@ -104,7 +109,9 @@ witness can now be a third, fourth, and so on, pruned or not, without the
 | `/tx/<txid>/outspend/<vout>` | `{"spent":true,"txid":"…","vin":N,"status":{…}}` or `{"spent":false}` | `application/json` | "spent": fetch the spender and verify it spends the output. "unspent": never proof |
 | `/block/<hash>/header` | the serialized header (182 bytes, 364 hex) | `text/plain` | it hashes to the block hash other operators confirm |
 
-Every body is **electrs' format byte for byte** (the reference is
+Every answer the witness gives as electrs would is **electrs' format byte for
+byte**, and the cases where it deliberately answers differently are listed
+under "Where it differs from electrs" below (the reference is
 `btx-esplora/electrs/src/rest.rs` and the live `api.btxscan.io`): the key
 order, `block_time` being the header's own timestamp, merkle branch entries in
 display order, and the 404 bodies `Transaction not found`,
@@ -166,6 +173,32 @@ Anything else is **404 `Output not known to this witness`**: an output created
 below the window and gone from the UTXO set was spent somewhere this node
 cannot see. The mempool is read before the index is checked against the tip,
 so a spend that moves from the mempool into a block in between is still seen.
+Outside the window the second case is one `gettxout` with the mempool, which
+also sees a spend that arrived in the mempool together with the transaction
+it spends; asking `getmempoolentry` about the funding transaction instead, as
+0.9.2's first build did, read that pair as "unspent".
+
+**Only from a node that is keeping up.** "Unspent", and the misses that say
+"not confirmed" (`/status` 404 or `{"confirmed":false}`, `/merkle-proof`
+404), are answered only by a node that is not in IBD, not behind its own best
+header or the network height, whose newest block is under 30 minutes old by
+its timestamp (and its median time under an hour), and whose OUTBOUND peers
+agree it is at the tip (`getpeerinfo`): at least one has shown headers up to
+its tip, and none more than one block past it. Otherwise they are 503.
+
+The peer test exists because of what witness-1 did on 2026-11-28: its node sat
+8 to 12 blocks behind with `headers == blocks` and `is_stale` false, and it
+answered `{"spent":false}` for an output api.btxscan.io already saw spent in
+its mempool. A node cannot see its own lag in its own counters; its peers'
+`synced_headers` showed it (291,392 against its 291,390, measured an hour
+later). Only headers the node itself accepted count, so a peer cannot claim a
+height it has not shown; `startingheight`, which a peer merely states, and
+inbound peers are not read. The 30 minutes are measured: over the
+2,000 mainnet blocks to 291,372 the longest gap was 1,165 s and the 99.9th
+percentile 897 s. A node that loses every peer keeps `headers == blocks`; with
+only the app's two-hour UI threshold, a node cut off as the signer was by its
+Wi-Fi outage of 2026-11-04 would have kept saying "unspent" for about 110
+minutes.
 
 ### Where it differs from electrs, deliberately
 
@@ -174,6 +207,8 @@ so a spend that moves from the mempool into a block in between is still seen.
 | unknown txid, `/status` | `200 {"confirmed":false}` | `404 {"error":"not found"}` | `404 Transaction not found` |
 | output it cannot place, `/outspend` | `200 {"spent":false}` | — | `404 Output not known to this witness` |
 | uppercase txid or hash | accepted | — | 404: one id, one spelling |
+| vout past the last output, tx outside the window (mempool included) | `200 {"spent":false}` | 404 | `404 Output not known to this witness` |
+| `HEAD`, `POST`, `/blocks/tip/hash`, other electrs routes | served | — | 404 |
 | index building, or a reorg in flight | — | `503` while it re-checks | `503` |
 
 A pruned witness cannot tell "never existed" from "confirmed below my window",
@@ -186,9 +221,17 @@ segment, GET only.
 
 ### When the node is slow, or prunes under the index
 
-- **A slow node keeps its slots, on purpose.** A connection holds one of the
-  eight slots the index also uses until the node answers it (the RPC client
-  allows 60 s per call, and an outspend makes up to five). An answer deadline
+- **Eight node slots, split.** Requests share seven and the index has one of
+  its own, so a flood of slow requests cannot stop the index following the
+  chain. A request takes its slot only once its request line has arrived: a
+  connection that sends nothing holds one of 256 connection places, never a
+  node slot (0.9.2's first build took the slot at accept, so eight idle
+  sockets stopped everything for ten seconds at a time). The slot is given
+  back before the answer is written, and the write has its own ten-second
+  deadline, so a client that never reads holds neither.
+- **A slow node keeps its slots, on purpose.** A request holds its slot until
+  the node answers it (the RPC client allows 60 s per call, and an outspend
+  makes up to five). An answer deadline
   that replied 503 and freed the slot was tried and withdrawn: btxd keeps
   working on a call its caller dropped, so a slow node would be handed eight new
   calls every deadline on top of the ones it is still running. That fills the
@@ -199,6 +242,14 @@ segment, GET only.
   first scan, or the index fell behind past the prune line) starts the index
   again from the node's lowest block. It answers 503 while it rebuilds, instead
   of asking for the pruned block forever and answering 503 until a restart.
+- **A node started from a snapshot** that is still validating in the
+  background holds no blocks at or below the snapshot's base (`Block not
+  available (not fully downloaded)`). The index reads `getchainstates` and
+  starts above the base.
+- **The index never holds more than 1.5 million entries** (transactions plus
+  spent outpoints, about 240 MiB; mainnet's 100,000-block window was 344,482).
+  The window counts blocks, not what is in them; past the cap the oldest
+  blocks go first, and outputs in them are answered 404, an abstention.
 
 ### Measured on the 3060 signer, a pruned mainnet node
 
