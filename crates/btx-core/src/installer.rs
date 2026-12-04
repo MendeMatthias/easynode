@@ -1011,6 +1011,18 @@ fn verify_btxd_reports_tag_within(
 ) -> AppResult<()> {
     let mut cmd = std::process::Command::new(btxd);
     cmd.arg("--version");
+    // The same AppImage cleanup the real launch gets
+    // (`node::appimage_engine_env`): this check is meant to run the staged
+    // engine on its own libraries. With AppRun's `LD_LIBRARY_PATH` a library
+    // missing from the package is taken from the AppImage and the check
+    // passes an engine that cannot start on its own.
+    #[cfg(target_os = "linux")]
+    for (k, v) in crate::node::appimage_engine_env(std::env::vars_os()) {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2432,6 +2444,21 @@ mod tests {
         );
         // Setup's limit is the longer one.
         assert!(SETUP_VERSION_CHECK_TIMEOUT > VERSION_CHECK_TIMEOUT);
+    }
+
+    /// The staged engine's version check runs it without the AppImage's
+    /// search paths, like the real launch (`node::appimage_engine_env`).
+    #[test]
+    fn the_version_check_applies_the_appimage_cleanup() {
+        let src = include_str!("installer.rs");
+        let check = src
+            .split("\nfn verify_btxd_reports_tag_within(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("verify_btxd_reports_tag_within");
+        assert!(check.contains("appimage_engine_env(std::env::vars_os())"));
+        let cleanup = check.find("appimage_engine_env").unwrap();
+        assert!(cleanup < check.find("output_within(cmd").unwrap());
     }
 
     /// `returning_launch_paths`'s test of a folder, without a HOME.
