@@ -1023,6 +1023,12 @@ fn verify_btxd_reports_tag_within(
             None => cmd.env_remove(k),
         };
     }
+    // And on a Mac, without a person's dyld override paths
+    // (`node::macos_engine_env`), for the same reason.
+    #[cfg(target_os = "macos")]
+    for (k, _) in crate::node::macos_engine_env(std::env::vars_os()) {
+        cmd.env_remove(k);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
