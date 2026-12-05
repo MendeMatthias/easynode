@@ -5873,7 +5873,7 @@ mod tests {
     async fn a_stop_request_that_does_not_arrive_is_made_again_with_sigterm() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let mut controller = start_shim(tmp.path(), &term_recording_node(tmp.path())).await;
+        let mut controller = start_term_recording_node(tmp.path()).await;
         let cli = tmp.path().join("btx-cli-refused");
         let args_file = tmp.path().join("cli-args");
         std::fs::write(
@@ -5992,7 +5992,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_stop_request_is_made_again_over_rpc_on_the_conf_port() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut controller = start_shim(tmp.path(), &term_recording_node(tmp.path())).await;
+        let mut controller = start_term_recording_node(tmp.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // `start_shim` launched with this conf; the port moves after the
@@ -6089,32 +6089,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_stale_names_the_launch_conf() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        // A stale daemon whose name is btxd (a script's comm is its file
-        // name), recorded in the pidfile.
-        let shim = tmp.path().join("btxd");
-        std::fs::write(&shim, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut stale = None;
-        for _ in 0..EXEC_RETRIES {
-            match std::process::Command::new(&shim).spawn() {
-                Ok(c) => {
-                    stale = Some(c);
-                    break;
-                }
-                Err(_) => std::thread::sleep(EXEC_RETRY_WAIT),
-            }
-        }
-        let mut stale = stale.expect("stale daemon spawn");
-        std::fs::write(pidfile_path(tmp.path()), stale.id().to_string()).unwrap();
+        // A stale daemon whose name is btxd, recorded in the pidfile. A real
+        // binary, not a shell script: `ps -o comm=` names a script `btxd` on
+        // Linux but `/bin/sh` on macOS, where this test then never reached
+        // btx-cli (measured 2026-12-05).
+        let mut stale = spawn_a_process_named_btxd(tmp.path());
+        let stale_pid = stale.id().expect("the stand-in's pid");
+        std::fs::write(pidfile_path(tmp.path()), stale_pid.to_string()).unwrap();
         let args_file = tmp.path().join("cli-args");
         let cli = refusing_cli(tmp.path(), &args_file);
         let conf = tmp.path().join("launch.conf");
         std::fs::write(&conf, "rpcport=19558\n").unwrap();
         NodeController::stop_stale(tmp.path(), &cli, Some(&conf)).await;
-        let _ = stale.kill();
-        let _ = stale.wait();
+        let _ = stale.kill().await;
         if let Ok(args) = std::fs::read_to_string(&args_file) {
             assert!(
                 args.contains(&format!("-conf={}", conf.display())),
@@ -6147,10 +6135,27 @@ mod tests {
     #[cfg(unix)]
     fn term_recording_node(dir: &std::path::Path) -> String {
         format!(
-            "trap 'echo term > {d}/got-term; exit 0' TERM\n\
+            "trap 'echo term > {d}/got-term; exit 0' TERM\n: > {d}/node-ready\n\
              while [ ! -e {d}/stop-asked ]; do sleep 0.2; done\nexit 0",
             d = dir.display()
         )
+    }
+
+    /// Starts [`term_recording_node`] and waits until its TERM trap is set.
+    /// `start` returns as soon as the shell exists; a SIGTERM that arrives
+    /// before the shell has read its `trap` line ends it the default way and
+    /// leaves no `got-term`. With the whole suite running in parallel on a
+    /// Mac that happened in 2 runs of 6 (measured 2026-12-05).
+    #[cfg(unix)]
+    async fn start_term_recording_node(dir: &std::path::Path) -> NodeController {
+        let controller = start_shim(dir, &term_recording_node(dir)).await;
+        for _ in 0..200 {
+            if dir.join("node-ready").exists() {
+                return controller;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the stand-in node never set its TERM trap");
     }
 
     /// The negative: a stop request that arrives (btx-cli exits 0) is the
@@ -6160,7 +6165,7 @@ mod tests {
     async fn a_stop_request_that_arrives_sends_no_signal() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let mut controller = start_shim(tmp.path(), &term_recording_node(tmp.path())).await;
+        let mut controller = start_term_recording_node(tmp.path()).await;
         let cli = tmp.path().join("btx-cli-ok");
         std::fs::write(
             &cli,
