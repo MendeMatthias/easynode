@@ -97,7 +97,12 @@ engine_clean_start() {
       return 43
     fi
     say "CLEAN START OK (masked): without the standard library btxd -swapnet=1 refuses to start, and says why"
-    rm -rf "$work"
+    # The start has reported its failure, but that btxd may still be writing
+    # its shutdown files (peers.dat, fee_estimates.dat). Wait for the one
+    # process on this datadir to end before removing the folder under it.
+    local i
+    for i in $(seq 1 60); do pgrep -f -- "-datadir=$data " > /dev/null || break; sleep 1; done
+    rm -rf "$work" || say "  (left $work behind: it was still being written)"
     return 0
   fi
 
