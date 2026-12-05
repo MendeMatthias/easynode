@@ -79,6 +79,28 @@ name: Build macOS btxd (Metal source build, smoked on the runner)
 # script that checks exactly that, and 0.34 packaging refuses a btxd that fails
 # it, so this workflow runs it rather than reimplementing it.
 #
+# ⚠ PYTHON, FROM 0.34.16. btxd links libpython for its in-process SwapNet
+# worker (upstream's cmake/SwapNet.cmake: Python >= 3.11 with headers and the
+# `cryptography` module), and it needs that library to START, even with
+# -swapnet=0. Measured 2026-12-05, run 47510744827, release-0.34.18 at
+# e9efdc52: this workflow as it was stops at configure. FindPython3 takes the
+# runner's Homebrew interpreter (3.15.2) and then finds no headers or library
+# for it, because the depends toolchain confines the search to its own prefix:
+# "Could NOT find Python3 (missing: Python3_INCLUDE_DIRS Python3_LIBRARIES
+# Development ...)". A Mac the app runs on may have no Python at all, so
+# the job installs one pinned CPython, builds against it and ships it inside
+# the package. The packaging is UPSTREAM'S, not ours:
+# scripts/release/bundle_macos_python_runtime.py copies the linked
+# Python.framework to lib/Python.framework/Versions/3.X beside bin/, rewrites
+# every load command to @loader_path and ad-hoc signs what it rewrote. On macOS
+# there is no PackagedPythonHome (upstream's src/swapnet/embed.cpp has it for
+# Linux only): a framework CPython finds its standard library from where its
+# own library file is, which is why the framework layout is kept.
+# A tree that does not link Python, every tag up to 0.34.15, takes none of
+# these steps and is built and uploaded as before, with one difference:
+# SHA256SUMS.txt now lists every file of the package, so it also names the
+# three BTXD_* text files beside btxd and btx-cli.
+#
 # Security: workflow_dispatch only, `permissions: contents: read`, no secrets.
 # The one input reaches a shell through `env:` and is dereferenced as an
 # ordinary variable, never expanded by the ${{ }} templater into script text —
@@ -95,6 +117,22 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # The CPython btxd is built against and that ships inside the package, for an
+  # engine that embeds Python (0.34.16 on). The same exact version as
+  # btxd-linux.yml, so one cffi minor (cp314) serves every platform.
+  ENGINE_PYTHON_VERSION: "3.14.10"
+  # python.org's installer, pinned by BYTES: the sha256 of
+  # python-3.14.10-macos11.pkg (signed "Developer ID Installer: Python Software
+  # Foundation (BMM5U3QVKW)", notarized), read 2026-12-05. python.org rather
+  # than Homebrew because upstream's bundler needs a framework build, and a
+  # Homebrew bottle cannot be pinned: `brew install` gives this week's.
+  ENGINE_PYTHON_PKG_SHA256: "286c7018aa2730f6747ca433dccdc2b31be45f078a9ea0ffa44d5f06368fd2d7"
+  # ...and the sha256 of the framework library that installer delivers,
+  # Python.framework/Versions/3.14/Python (universal2). This is the file btxd
+  # links. A runner image that already carries another 3.14 is caught here.
+  ENGINE_LIBPYTHON_SHA256: "911c6fc490da724c682a88115498b4058296a63d3d9167f193409b3b1569880d"
 
 jobs:
   build-btxd:
@@ -159,6 +197,24 @@ jobs:
           fi
           echo "tree pristine at $(git rev-parse HEAD)"
 
+      # Asked of the tree, not of a version number, exactly as btxd-linux.yml
+      # asks it: a branch can link Python before its version string says so.
+      - name: Does this engine embed Python?
+        id: py
+        working-directory: btx
+        run: |
+          set -euo pipefail
+          hits=$(grep -rnE 'find_package\(Python3[^)]*Development' \
+            CMakeLists.txt cmake src 2>/dev/null || true)
+          if [ -n "$hits" ]; then
+            echo "this tree links libpython:"
+            echo "$hits" | sed 's/^/  /'
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "this tree does not link libpython; it is built as before"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install build dependencies
         run: |
           set -euo pipefail
@@ -175,6 +231,67 @@ jobs:
           cmake --version | head -1
           clang++ --version | head -1
           xcodebuild -version
+
+      # NOT actions/setup-python, and NOT Homebrew. Both would work on this
+      # runner; neither says which bytes it installed. The installer is fetched
+      # from python.org and refused unless it is the pinned file.
+      - name: Python for the embedded SwapNet worker (python.org framework, pinned by sha256)
+        if: steps.py.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          minor="${ENGINE_PYTHON_VERSION%.*}"
+          pkg="$RUNNER_TEMP/python-$ENGINE_PYTHON_VERSION-macos11.pkg"
+          curl -fsSL --retry 3 -o "$pkg" \
+            "https://www.python.org/ftp/python/$ENGINE_PYTHON_VERSION/python-$ENGINE_PYTHON_VERSION-macos11.pkg"
+          got=$(shasum -a 256 "$pkg" | cut -d' ' -f1)
+          if [ "$got" != "$ENGINE_PYTHON_PKG_SHA256" ]; then
+            echo "::error::$pkg is $got, this workflow pins $ENGINE_PYTHON_PKG_SHA256."
+            echo "::error::Look at what changed, then move ENGINE_PYTHON_PKG_SHA256 on purpose."
+            exit 1
+          fi
+          pkgutil --check-signature "$pkg" | sed -n '1,6p'
+          sudo installer -pkg "$pkg" -target / > /dev/null
+          prefix="/Library/Frameworks/Python.framework/Versions/$minor"
+          PY="$prefix/bin/python$minor"
+          [ -x "$PY" ] || { echo "::error::the installer left no $PY"; exit 1; }
+          got=$(shasum -a 256 "$prefix/Python" | cut -d' ' -f1)
+          if [ "$got" != "$ENGINE_LIBPYTHON_SHA256" ]; then
+            echo "::error::$prefix/Python is $got, this workflow pins $ENGINE_LIBPYTHON_SHA256."
+            echo "::error::That is not the library of the pinned installer."
+            exit 1
+          fi
+          echo "framework library is the pinned file: $got"
+          have=$("$PY" -I -c 'import platform, sysconfig; print(platform.python_version(), sysconfig.get_config_var("PYTHONFRAMEWORK"))')
+          [ "$have" = "$ENGINE_PYTHON_VERSION Python" ] \
+            || { echo "::error::expected a framework build of $ENGINE_PYTHON_VERSION, got '$have'"; exit 1; }
+          # ONE cryptography on every platform, and it is upstream's: the
+          # version upstream tested the worker with.
+          tested=btx/contrib/swapnet/requirements-tested-runtime.txt
+          req=easynode/apps/node/scripts/lib/engine-python-requirements-macos.txt
+          want=$(sed -n 's/^cryptography==//p' "$tested" 2>/dev/null || true)
+          ours=$(sed -n 's/^cryptography==\([^ ]*\).*/\1/p' "$req")
+          if [ -z "$want" ] || [ "$want" != "$ours" ]; then
+            echo "::error::upstream tests cryptography==${want:-(nothing found in $tested)}, $req pins $ours."
+            exit 1
+          fi
+          echo "cryptography $ours is upstream's tested pin"
+          # --require-hashes + --only-binary: exactly the three files the
+          # requirements file names, nothing compiled, nothing else resolved.
+          # sudo because the framework belongs to root; -H so pip's cache does not.
+          sudo -H "$PY" -I -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --only-binary :all: -r "$req"
+          "$PY" -I -c '
+          import platform, sqlite3, sys
+          import cryptography
+          from cryptography.hazmat.backends.openssl import backend
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          print("python      ", platform.python_version(), "at", sys.prefix)
+          print("cryptography", cryptography.__version__, "/", backend.openssl_version_text())
+          print("sqlite3     ", sqlite3.sqlite_version, "(the framework own copy, not the one btxd links)")
+          '
+          echo "ENGINE_PYTHON=$PY" >> "$GITHUB_ENV"
+          echo "ENGINE_PYTHON_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "ENGINE_PYTHON_MINOR=$minor" >> "$GITHUB_ENV"
 
       - name: Build the tree's own depends (Boost, libevent, sqlite, zeromq)
         working-directory: btx
@@ -244,7 +361,27 @@ jobs:
           # runs a monetary node and never uses the model plane. OFF compiles
           # every `#ifdef ENABLE_MODELNET` block out, including the `-modelnet`
           # option itself, so nothing may pass -modelnet=0 to this btxd.
+          # Python (0.34.16 on): every path given, nothing searched. The depends
+          # toolchain confines find_library and find_path to its own prefix
+          # (the libomp note above), and left to itself FindPython3 on this
+          # runner would take one of the image's Homebrew Pythons. The library
+          # is named through the framework's own lib/libpython3.X.dylib link;
+          # the load command the linker writes is the framework's install name,
+          # .../Python.framework/Versions/3.X/Python, which is what upstream's
+          # bundler looks for. A tree that embeds no Python gets no argument.
+          python_args=()
+          if [ -n "${ENGINE_PYTHON:-}" ]; then
+            python_args=(
+              -DPython3_EXECUTABLE="$ENGINE_PYTHON"
+              -DPython3_ROOT_DIR="$ENGINE_PYTHON_PREFIX"
+              -DPython3_FIND_STRATEGY=LOCATION
+              -DPython3_INCLUDE_DIR="$ENGINE_PYTHON_PREFIX/include/python$ENGINE_PYTHON_MINOR"
+              -DPython3_LIBRARY="$ENGINE_PYTHON_PREFIX/lib/libpython$ENGINE_PYTHON_MINOR.dylib"
+            )
+            echo "embedding Python: $ENGINE_PYTHON"
+          fi
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            ${python_args[@]+"${python_args[@]}"} \
             -DCMAKE_TOOLCHAIN_FILE=depends/arm64-apple-darwin/toolchain.cmake \
             -DCMAKE_PROJECT_INCLUDE="$SHIMS/zmq-depends.cmake" \
             -DBTX_APPLE_LIBOMP_INCLUDE_DIR=/opt/homebrew/opt/libomp/include \
@@ -273,7 +410,11 @@ jobs:
       # still produce a btxd that will not start on a Mac without Homebrew, or
       # one that advertises -zmqpub* and publishes nothing. Upstream ships the
       # check and 0.34 packaging refuses a btxd that fails it, so run theirs.
+      # For an engine that embeds Python the gate runs further down, on the
+      # PACKAGED binaries: here btxd still names the build machine's
+      # /Library/Frameworks Python, which is the thing the package replaces.
       - name: Upstream's release gate (static ZMQ, no Homebrew load commands, it launches)
+        if: steps.py.outputs.needed != 'true'
         working-directory: btx
         run: |
           set -euo pipefail
@@ -326,15 +467,21 @@ jobs:
           set -euo pipefail
           out="$GITHUB_WORKSPACE/btxd-dist"
           mkdir -p "$out"
-          cp build/bin/btxd build/bin/btx-cli "$out/"
+          # Two layouts. Without Python: btxd and btx-cli at the top, as every
+          # engine up to 0.34.15. With Python: bin/ beside lib/, because
+          # upstream's bundler puts the framework in <root>/lib and writes
+          # load commands relative to bin/. The provenance files stay at the top.
+          bin="$out"
+          if [ -n "${ENGINE_PYTHON:-}" ]; then bin="$out/bin"; mkdir -p "$bin"; fi
+          cp build/bin/btxd build/bin/btx-cli "$bin/"
           # NO strip, matching the Linux path and the release packaging.
-          file "$out/btxd"
+          file "$bin/btxd"
           # What the binary REPORTS and which commit it came from, so a
           # downstream job verifies both without trusting a filename. The
           # reported version can legitimately lag the tag: a branch that never
           # bumped CLIENT_VERSION_BUILD reports the older number, which is why
           # the package declares what it carries in .btxd-version instead.
-          "$out/btxd" --version | head -1 | grep -oE 'v[0-9]+(\.[0-9]+)+' > "$out/BTXD_VERSION"
+          "$bin/btxd" --version | head -1 | grep -oE 'v[0-9]+(\.[0-9]+)+' > "$out/BTXD_VERSION"
           git rev-parse HEAD > "$out/BTXD_COMMIT"
           # The source fingerprint the goldens are bound to. Two builds of the
           # same ref must agree here; a difference means the trees differed.
@@ -345,8 +492,103 @@ jobs:
           # Any non-system load command a user's Mac may not have. The gate
           # above already fails on Homebrew paths; listing them makes a surprise
           # dependency visible in the build log instead of at runtime.
-          otool -L "$out/btxd" | sed 's/^/  /'
-          (cd "$out" && shasum -a 256 btxd btx-cli | tee SHA256SUMS.txt)
+          otool -L "$bin/btxd" | sed 's/^/  /'
+
+      # UPSTREAM'S OWN BUNDLER, called as upstream's package_release_archive.py
+      # calls it. It copies the linked framework, the standard library and the
+      # two third-party imports into <root>/lib, rewrites load commands to
+      # @loader_path, ad-hoc signs what it rewrote, checks that every
+      # dependency resolves inside the tree, and imports the worker's modules
+      # with the staged interpreter and no environment. It raises on anything
+      # it does not understand, and then nothing is uploaded.
+      - name: Bundle the Python runtime into the package (upstream's bundler)
+        if: steps.py.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          "$ENGINE_PYTHON" -I - "$GITHUB_WORKSPACE/btx" "$GITHUB_WORKSPACE/btxd-dist" "$ENGINE_PYTHON" <<'PY'
+          import importlib.util, sys
+          source, root, python = sys.argv[1:4]
+          spec = importlib.util.spec_from_file_location(
+              "bundle_macos_python_runtime", source + "/scripts/release/bundle_macos_python_runtime.py")
+          bundler = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bundler)
+          files = bundler.bundle_macos_python(root, source_root=source, python=python, architecture="arm64")
+          if not files:
+              sys.exit("the bundler staged nothing: btxd does not name a Python framework")
+          print(f"bundled {len(files)} files under lib/")
+          PY
+          fw="btxd-dist/lib/Python.framework/Versions/$ENGINE_PYTHON_MINOR"
+          [ -f "$fw/Python" ] && [ -f "$fw/lib/python$ENGINE_PYTHON_MINOR/os.py" ] \
+            || { echo "::error::no framework or standard library under $fw"; exit 1; }
+          echo "package: $(find btxd-dist -type f | wc -l | tr -d ' ') files, $(du -sk btxd-dist | cut -f1) KiB"
+          otool -L btxd-dist/bin/btxd | sed 's/^/  /'
+
+      # The same gate as above, now on what ships. Then a stricter reading of
+      # the whole package with upstream's own archive rule: every Mach-O in it
+      # may name only the system, @loader_path, @rpath or @executable_path.
+      # No /opt/homebrew, no /Library/Frameworks, no build-machine path.
+      - name: Upstream's release gate on the packaged binaries, and every Mach-O stays inside
+        if: steps.py.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          python3 btx/scripts/release/verify_release_btxd.py btxd-dist/bin/btxd btxd-dist/bin/btx-cli
+          "$ENGINE_PYTHON" -I - "$GITHUB_WORKSPACE/btx" "$GITHUB_WORKSPACE/btxd-dist" <<'PY'
+          import importlib.util, sys
+          from pathlib import Path
+          source, root = sys.argv[1:3]
+          spec = importlib.util.spec_from_file_location(
+              "verify_release_btxd", source + "/scripts/release/verify_release_btxd.py")
+          verify = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = verify
+          spec.loader.exec_module(verify)
+          magic = {b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+                   b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+          problems, seen = [], 0
+          for path in sorted(Path(root).rglob("*")):
+              if not path.is_file() or path.is_symlink():
+                  continue
+              with path.open("rb") as stream:
+                  if stream.read(4) not in magic:
+                      continue
+              seen += 1
+              problems += verify.macos_archive_load_problems(path, str(path.relative_to(root)))
+          for line in problems:
+              print("::error::" + line)
+          if problems or not seen:
+              sys.exit(f"{len(problems)} load path problem(s) in {seen} Mach-O files")
+          print(f"{seen} Mach-O files, every load command and runpath stays inside the package or the system")
+          PY
+
+      # The proof that the package is complete. The build machine's own
+      # framework is MOVED AWAY first, so the only Python 3.X left on this
+      # runner at the path btxd was linked against is the package's. `masked`
+      # is the control: the same start with the bundled standard library hidden
+      # MUST fail. engine-runtime-macos.sh says what each mode asserts.
+      - name: Start the package with an empty environment (the build's Python moved away)
+        if: steps.py.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          away="$ENGINE_PYTHON_PREFIX.away"
+          sudo mv "$ENGINE_PYTHON_PREFIX" "$away"
+          trap 'sudo mv "$away" "$ENGINE_PYTHON_PREFIX"' EXIT
+          [ ! -e "$ENGINE_PYTHON_PREFIX/Python" ] || { echo "::error::the build's framework is still there"; exit 1; }
+          for mode in swapnet0 swapnet1 masked; do
+            echo "::group::clean start: $mode"
+            bash easynode/apps/node/scripts/lib/engine-runtime-macos.sh clean-start btxd-dist "$mode"
+            echo "::endgroup::"
+          done
+          echo "CLEAN START PASSED: swapnet0 swapnet1 masked"
+
+      - name: sha256 of everything in the package
+        run: |
+          set -euo pipefail
+          cd btxd-dist
+          # Every file, not only the two binaries: with Python the runtime is a
+          # few thousand files and all of them ship.
+          find . -type f ! -name SHA256SUMS.txt -print0 | sort -z \
+            | xargs -0 shasum -a 256 | sed 's|  \./|  |' > SHA256SUMS.txt
+          grep -E '  (bin/)?btx[a-z-]*$' SHA256SUMS.txt
+          echo "$(wc -l < SHA256SUMS.txt | tr -d ' ') files listed; digest of the list: $(shasum -a 256 < SHA256SUMS.txt | cut -d' ' -f1)"
 
       - name: Upload btxd artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
