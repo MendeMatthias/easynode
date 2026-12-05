@@ -16,7 +16,8 @@
 #             hidden MUST fail, and must say SwapNet is why. If it started,
 #             swapnet1 passing would not show the bundled runtime is in use.
 #
-# Regtest only, its own datadir, ports and TMPDIR. It stops the node it started
+# Regtest only, its own datadir, ports (P2P on loopback, so the macOS firewall
+# has nothing to ask) and TMPDIR. It stops the node it started
 # by that node's own datadir and never looks for other btxd processes.
 set -euo pipefail
 
@@ -76,7 +77,7 @@ engine_clean_start() {
   # shellcheck disable=SC2086
   env -i HOME="$work/home" TMPDIR="$work/tmp" PATH=/usr/bin:/bin \
     "$pkg/bin/btxd" -regtest -datadir="$data" -rpcport="$ENGINE_RPC_PORT" \
-    -port="$ENGINE_P2P_PORT" -fallbackfee=0.0001 -daemonwait $flag \
+    -bind="127.0.0.1:$ENGINE_P2P_PORT" -fallbackfee=0.0001 -daemonwait $flag \
     > "$work/start.out" 2>&1 || started=0
 
   if [ "$mode" = masked ]; then
