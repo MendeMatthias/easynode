@@ -1642,6 +1642,60 @@ where
     out
 }
 
+/// The dyld variables that make btxd load a library from somewhere other than
+/// the place its own load commands name. An engine that embeds Python (0.34.16
+/// on) carries `lib/Python.framework` and reaches it through `@loader_path`.
+///
+/// Measured 2026-12-05 on an M5, macOS 27.2.1, regtest, a CI build of
+/// release-0.34.18 at e9efdc52 packaged by upstream's
+/// `bundle_macos_python_runtime.py`:
+///
+///   * `DYLD_FRAMEWORK_PATH` naming a folder that holds another
+///     `Python.framework/Versions/3.14` (python.org installs one in
+///     `/Library/Frameworks`): btxd maps THAT `Python`, with `-swapnet=0` too.
+///     With `-swapnet=1` it stops at init, `SwapNet engine error: import
+///     (ModuleNotFoundError)`, exit 1, because that Python has no
+///     `cryptography`.
+///   * `DYLD_LIBRARY_PATH` naming a folder that holds `libssl.3.dylib` and
+///     `libcrypto.3.dylib` (Homebrew's `lib` does): the bundled `_ssl` and
+///     `_hashlib` map those instead of the engine's own, matched by file name.
+///   * `DYLD_FALLBACK_LIBRARY_PATH` changed nothing, so it is left alone: dyld
+///     reads it only for a library it did not find.
+///
+/// The two `DYLD_VERSIONED_*` variables override in the same way when the
+/// other copy is newer, so they go too. macOS itself drops all of these for a
+/// hardened-runtime process; the engine is signed ad-hoc without it, which is
+/// why they reach it.
+pub const MACOS_DYLD_OVERRIDES: [&str; 4] = [
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_VERSIONED_FRAMEWORK_PATH",
+    "DYLD_VERSIONED_LIBRARY_PATH",
+];
+
+/// What to take out of the app's environment before btxd starts on macOS: each
+/// of [`MACOS_DYLD_OVERRIDES`] that is set. Empty when none is, which is every
+/// start from Finder or as a login item (the live child's environment holds no
+/// `DYLD_*`); they arrive only when the app is started from a shell that
+/// exports them. Same shape as [`engine_search_path_env`], so both spawn sites
+/// apply it the same way.
+pub fn macos_engine_env<I, K, V>(vars: I) -> Vec<(String, Option<String>)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let mut out: Vec<(String, Option<String>)> = vars
+        .into_iter()
+        .filter_map(|(k, _)| k.as_ref().to_str().map(str::to_string))
+        .filter(|k| MACOS_DYLD_OVERRIDES.contains(&k.as_str()))
+        .map(|k| (k, None))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The whole search-path fix for the engine's environment on Linux: the
 /// AppImage cleanup above, and then, when an `LD_LIBRARY_PATH` still reaches
 /// btxd, the engine's own `lib/` (beside `btxd`, what its RUNPATH
@@ -4645,6 +4699,12 @@ impl NodeController {
                 None => cmd.env_remove(k),
             };
         }
+        // On a Mac, keep a person's dyld override paths away from btxd, so it
+        // loads the Python and OpenSSL its package carries (`macos_engine_env`).
+        #[cfg(target_os = "macos")]
+        for (k, _) in macos_engine_env(std::env::vars_os()) {
+            cmd.env_remove(k);
+        }
         // Never flash a console window on Windows for the daemon. Compiled out on
         // macOS (the only platform that currently runs btxd), so solo is unchanged.
         #[cfg(windows)]
@@ -7026,6 +7086,64 @@ consensus-validator service.";
             .expect("NodeController::start");
         assert!(start.contains("engine_search_path_env(btxd, std::env::vars_os())"));
         assert!(start.find("engine_search_path_env").unwrap() < start.find("cmd.spawn()").unwrap());
+    }
+
+    #[test]
+    fn macos_engine_env_drops_the_dyld_override_paths_and_nothing_else() {
+        let env = [
+            ("HOME", "/Users/u"),
+            ("PATH", "/usr/bin:/bin"),
+            ("DYLD_FRAMEWORK_PATH", "/Library/Frameworks"),
+            ("DYLD_LIBRARY_PATH", "/opt/homebrew/lib"),
+            ("DYLD_VERSIONED_LIBRARY_PATH", "/opt/x"),
+            ("DYLD_VERSIONED_FRAMEWORK_PATH", "/opt/y"),
+            // Measured harmless, and a person's own choice: both stay.
+            ("DYLD_FALLBACK_LIBRARY_PATH", "/opt/homebrew/lib"),
+            ("DYLD_INSERT_LIBRARIES", "/opt/z.dylib"),
+            ("BTX_MATMUL_BACKEND", "metal"),
+        ];
+        assert_eq!(
+            macos_engine_env(env),
+            vec![
+                ("DYLD_FRAMEWORK_PATH".to_string(), None),
+                ("DYLD_LIBRARY_PATH".to_string(), None),
+                ("DYLD_VERSIONED_FRAMEWORK_PATH".to_string(), None),
+                ("DYLD_VERSIONED_LIBRARY_PATH".to_string(), None),
+            ]
+        );
+    }
+
+    /// The environment the live child had on 2026-12-05, started by launchd.
+    #[test]
+    fn macos_engine_env_changes_nothing_for_a_finder_start() {
+        let env = [
+            ("BTX_MATMUL_BACKEND", "metal"),
+            ("HOME", "/Users/u"),
+            ("LOGNAME", "u"),
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("SHELL", "/bin/zsh"),
+            ("TMPDIR", "/var/folders/x/T/"),
+            ("USER", "u"),
+            ("XPC_FLAGS", "0x0"),
+            ("XPC_SERVICE_NAME", "easyNode"),
+        ];
+        assert!(macos_engine_env(env).is_empty());
+        assert!(macos_engine_env(Vec::<(String, String)>::new()).is_empty());
+    }
+
+    /// Both places that run btxd must apply it before the process starts.
+    #[test]
+    fn the_engine_spawn_and_the_version_check_apply_the_macos_cleanup() {
+        let src = include_str!("node.rs");
+        let start = src
+            .split("\n    pub async fn start(\n")
+            .nth(1)
+            .and_then(|s| s.split("\n    pub fn child_has_exited(").next())
+            .expect("NodeController::start");
+        assert!(start.contains("macos_engine_env(std::env::vars_os())"));
+        assert!(start.find("macos_engine_env").unwrap() < start.find("cmd.spawn()").unwrap());
+        let installer = include_str!("installer.rs");
+        assert!(installer.contains("crate::node::macos_engine_env(std::env::vars_os())"));
     }
 
     const ENGINE_BTXD: &str = "/home/u/.local/btx/v0.34.16/linux-x86_64/bin/btxd";
