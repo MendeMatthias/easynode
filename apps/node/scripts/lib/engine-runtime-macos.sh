@@ -90,18 +90,23 @@ engine_clean_start() {
     fi
     sed 's/^/  start: /' "$work/start.out"
     swaplines
+    # The start has reported its failure, but that btxd may still be writing
+    # its shutdown files (peers.dat, fee_estimates.dat). Wait for the one
+    # process on this datadir to end, so nothing of it is left running and
+    # the folder under it can be removed.
+    local i
+    for i in $(seq 1 60); do pgrep -f -- "-datadir=$data " > /dev/null || break; sleep 1; done
     # It must refuse FOR THIS REASON. A start that failed on a port or the
     # datadir would pass a looser control and prove nothing.
-    if ! grep -qi 'swapnet' "$work/start.out" "$data/regtest/debug.log" 2> /dev/null; then
+    # btxd logs its own arguments ("Command-line arg: swapnet=..."), so the
+    # bare word proves nothing: look for a SwapNet line that reports a failure.
+    if ! grep -hi 'swapnet' "$work/start.out" "$data/regtest/debug.log" 2> /dev/null \
+      | grep -v -i 'Command-line arg\|Config file arg' | grep -qi 'fail\|could not\|error'; then
       say "NEGATIVE CONTROL INCONCLUSIVE: the start failed, but nothing names SwapNet as the reason"
+      say "  (kept for a look: $work)"
       return 43
     fi
     say "CLEAN START OK (masked): without the standard library btxd -swapnet=1 refuses to start, and says why"
-    # The start has reported its failure, but that btxd may still be writing
-    # its shutdown files (peers.dat, fee_estimates.dat). Wait for the one
-    # process on this datadir to end before removing the folder under it.
-    local i
-    for i in $(seq 1 60); do pgrep -f -- "-datadir=$data " > /dev/null || break; sleep 1; done
     rm -rf "$work" || say "  (left $work behind: it was still being written)"
     return 0
   fi
@@ -135,7 +140,8 @@ engine_clean_start() {
     # Which Python did the loader really pick? Every mapped file that looks
     # like Python must be the package's own.
     pid="$(cat "$data/regtest/btxd.pid")"
-    out="$(lsof -p "$pid" 2> /dev/null | awk '{print $NF}' | grep -E 'Python\.framework|libpython|lib-dynload|site-packages' | sort -u || true)"
+    # -Fn prints each whole path on its own line, also one with a space in it.
+    out="$(lsof -p "$pid" -Fn 2> /dev/null | sed -n 's/^n//p' | grep -E 'Python\.framework|libpython|lib-dynload|site-packages' | sort -u || true)"
     [ -n "$out" ] || { say "btxd -swapnet=1 has no Python file mapped; this check cannot see the runtime"; return 47; }
     if printf '%s\n' "$out" | grep -v -F "$pkg/" | grep -q .; then
       say "btxd loaded Python files from OUTSIDE the package:"

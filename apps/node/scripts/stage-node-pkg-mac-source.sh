@@ -83,7 +83,9 @@ else
 fi
 
 for f in btxd btx-cli; do
-  [[ -x "$SRC_BIN/$f" ]] || { echo "error: $SRC_BIN/$f not found or not executable" >&2; exit 1; }
+  [[ -f "$SRC_BIN/$f" ]] || { echo "error: $SRC_BIN/$f not found" >&2; exit 1; }
+  # A downloaded CI artifact has lost its executable bits.
+  [[ -x "$SRC_BIN/$f" ]] || { echo "error: $SRC_BIN/$f is not executable. For a downloaded CI artifact run: chmod +x \"$SRC_BIN/btxd\" \"$SRC_BIN/btx-cli\"" >&2; exit 1; }
 done
 
 # A btxd that names a Python must find it inside the package, and nowhere else.

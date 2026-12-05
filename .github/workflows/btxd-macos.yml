@@ -97,7 +97,9 @@ name: Build macOS btxd (Metal source build, smoked on the runner)
 # Linux only): a framework CPython finds its standard library from where its
 # own library file is, which is why the framework layout is kept.
 # A tree that does not link Python, every tag up to 0.34.15, takes none of
-# these steps and is built and uploaded exactly as before.
+# these steps and is built and uploaded as before, with one difference:
+# SHA256SUMS.txt now lists every file of the package, so it also names the
+# three BTXD_* text files beside btxd and btx-cli.
 #
 # Security: workflow_dispatch only, `permissions: contents: read`, no secrets.
 # The one input reaches a shell through `env:` and is dereferenced as an
