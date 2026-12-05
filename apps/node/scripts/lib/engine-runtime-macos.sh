@@ -10,7 +10,7 @@
 #
 #   plain     an engine without SwapNet (up to 0.34.15): no -swapnet option
 #   swapnet0  starts with -swapnet=0
-#   swapnet1  starts with -swapnet=1, every SwapNet RPC below must answer, and
+#   swapnet1  starts with -swapnet=1, getswaphealth must answer, and
 #             every Python file the process has mapped must be inside the package
 #   masked    the control. The same start with the bundled standard library
 #             hidden MUST fail, and must say SwapNet is why. If it started,
@@ -115,9 +115,17 @@ engine_clean_start() {
 
   if [ "$mode" = swapnet1 ]; then
     local rpc
+    # getswaphealth is in every engine that has SwapNet and must answer. The
+    # other two arrived with 0.34.17: on 0.34.16 "Method not found" is the
+    # right answer, and anything else is a failure.
     for rpc in getswaphealth getswapreadiness getswapmode; do
-      out="$(cli "$rpc" 2>&1)" || { say "SwapNet RPC $rpc failed: $out"; swaplines; return 46; }
-      say "  $rpc: $(printf '%s' "$out" | tr -d '\n' | cut -c1-200)"
+      if out="$(cli "$rpc" 2>&1)"; then
+        say "  $rpc: $(printf '%s' "$out" | tr -d '\n' | cut -c1-200)"
+      elif [ "$rpc" != getswaphealth ] && printf '%s' "$out" | grep -q 'Method not found'; then
+        say "  $rpc: not in this engine (Method not found)"
+      else
+        say "SwapNet RPC $rpc failed: $out"; swaplines; return 46
+      fi
     done
     # Which Python did the loader really pick? Every mapped file that looks
     # like Python must be the package's own.
