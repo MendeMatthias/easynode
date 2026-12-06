@@ -1562,6 +1562,148 @@ pub fn build_node_command(
     (program, args, envs)
 }
 
+/// The variables an AppImage's AppRun sets that must not reach the engine:
+/// each is a search path, and AppRun points it into the AppImage.
+const APPIMAGE_SEARCH_PATH_VARS: [&str; 3] = ["LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH"];
+
+/// What to change in the engine's environment when this app runs from an
+/// AppImage: for each variable, the value to set or `None` to remove it.
+/// Empty when `APPDIR` is unset or relative, i.e. outside an AppImage.
+///
+/// Why (measured 2026-12-05 on the 3060, easyNode 0.9.2, engine v0.34.16):
+/// linuxdeploy's AppRun exports `LD_LIBRARY_PATH` with ten directories inside
+/// `$APPDIR` and points `PYTHONHOME` and `PYTHONPATH` there too, and btxd
+/// inherits all of it, because the child's environment is never cleared (see
+/// `build_node_command`). `LD_LIBRARY_PATH` outranks btxd's RUNPATH
+/// (`$ORIGIN/lib`), so the live signer's btxd had mapped
+/// `$APPDIR/usr/lib/libpython3.14.so.1.0` and `$APPDIR/usr/lib/libsqlite3.so.0`
+/// instead of the engine's own copies. Today they are byte-identical, so
+/// nothing shows. Two things break all the same:
+///
+///   * SwapNet. Upstream's `src/swapnet/embed.cpp` (`PackagedPythonHome`)
+///     finds Python's standard library beside the libpython the loader
+///     actually picked. The AppImage has no `usr/lib/python3.14/`, so with
+///     `-swapnet=1` btxd stops at init. Every launch passes `-swapnet=0`
+///     today, so nothing ships broken; it is the blocker for switching
+///     SwapNet on (easynode#260).
+///   * The engine file check. A file missing from the engine's `bin/lib` is
+///     silently taken from the AppImage, so the loader never names it and
+///     `engine_files` never repairs it, and an engine whose libraries differ
+///     from the AppImage's runs on the wrong ones.
+///
+/// Only entries inside `$APPDIR` are dropped. An entry the person set before
+/// starting the app stays, so the override this module promises power users
+/// still works; a variable left with no entry is removed. The spawn calls this
+/// through `engine_search_path_env`, which also keeps such an entry behind the
+/// engine's own libraries.
+pub fn appimage_engine_env<I, K, V>(vars: I) -> Vec<(String, Option<String>)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.as_ref().to_str()?.to_string(),
+                v.as_ref().to_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let get = |name: &str| {
+        vars.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    // `has_root`, not `is_absolute`: the same test on Linux, and it lets the
+    // unit tests run on the Windows and macOS CI, where `/tmp/app` has no
+    // drive and so is never "absolute".
+    let Some(appdir) = get("APPDIR").map(Path::new).filter(|p| p.has_root()) else {
+        return Vec::new();
+    };
+    // `/` would claim every path on the machine.
+    if appdir.parent().is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in APPIMAGE_SEARCH_PATH_VARS {
+        let Some(value) = get(name) else { continue };
+        let kept: Vec<&str> = value
+            .split(':')
+            .filter(|e| !e.is_empty() && !Path::new(e).starts_with(appdir))
+            .collect();
+        let had = value.split(':').filter(|e| !e.is_empty()).count();
+        if kept.len() == had {
+            continue;
+        }
+        out.push((name.to_string(), (!kept.is_empty()).then(|| kept.join(":"))));
+    }
+    out
+}
+
+/// The whole search-path fix for the engine's environment on Linux: the
+/// AppImage cleanup above, and then, when an `LD_LIBRARY_PATH` still reaches
+/// btxd, the engine's own `lib/` (beside `btxd`, what its RUNPATH
+/// `$ORIGIN/lib` names) put in front of it. Empty when nothing changes.
+///
+/// Why (measured 2026-12-05, AInode-build, regtest, engines v0.34.16 and
+/// release-0.34.18 at e9efdc52): an `LD_LIBRARY_PATH` the person set in their
+/// own profile outranks RUNPATH just as AppRun's does. With
+/// `/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu` in it, btxd mapped the
+/// system's `libevent_core` beside its own `libevent_extra` and died at init
+/// with `symbol lookup error: ... libevent_extra-2.1.so.7: undefined symbol:
+/// event_strlcpy_` (exit 127), on both engines and with `-swapnet=0`. With the
+/// engine's `lib/` first, both started, SwapNet included. A CUDA-style value
+/// (`/usr/local/cuda/lib64:/usr/lib/wsl/lib`) never broke anything and still
+/// reaches btxd, only behind the engine's own libraries. Nothing is added when
+/// no `LD_LIBRARY_PATH` reaches btxd: RUNPATH already does the job.
+pub fn engine_search_path_env<I, K, V>(btxd: &Path, vars: I) -> Vec<(String, Option<String>)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = vars
+        .into_iter()
+        .map(|(k, v)| (k.as_ref().to_os_string(), v.as_ref().to_os_string()))
+        .collect();
+    let mut out = appimage_engine_env(vars.iter().map(|(k, v)| (k, v)));
+    let ld = match out.iter().find(|(k, _)| k == "LD_LIBRARY_PATH") {
+        Some((_, v)) => v.clone(),
+        None => vars
+            .iter()
+            .find(|(k, _)| k == "LD_LIBRARY_PATH")
+            .and_then(|(_, v)| v.to_str().map(str::to_string)),
+    };
+    let Some(ld) = ld.filter(|v| v.split(':').any(|e| !e.is_empty())) else {
+        return out;
+    };
+    // Built with '/' rather than `Path::join`, so the unit tests read the same
+    // on the Windows CI; the spawn this serves is Linux-only.
+    let Some(dir) = btxd
+        .parent()
+        .filter(|d| d.has_root())
+        .and_then(|d| d.to_str())
+    else {
+        return out;
+    };
+    let lib = format!("{}/lib", dir.trim_end_matches('/'));
+    let rest = ld
+        .split(':')
+        .filter(|e| !e.is_empty() && Path::new(e) != Path::new(&lib));
+    let value = std::iter::once(lib.as_str())
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(":");
+    if value == ld {
+        return out;
+    }
+    out.retain(|(k, _)| k != "LD_LIBRARY_PATH");
+    out.push(("LD_LIBRARY_PATH".to_string(), Some(value)));
+    out
+}
+
 /// Extract the BTX release tag (e.g. `v0.31.0`) from a btxd install path laid out
 /// as `~/.local/btx/<tag>/<platform>/btxd` (see `installer::install_dir`). Returns
 /// `None` when no tag component is present — e.g. a bare test path like
@@ -4493,6 +4635,16 @@ impl NodeController {
         for (k, v) in &envs {
             cmd.env(k, v);
         }
+        // Inside an AppImage, take AppRun's search paths back out, and keep any
+        // LD_LIBRARY_PATH that still reaches btxd behind the engine's own lib/,
+        // so btxd loads its own libraries and Python (`engine_search_path_env`).
+        #[cfg(target_os = "linux")]
+        for (k, v) in engine_search_path_env(btxd, std::env::vars_os()) {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
         // Never flash a console window on Windows for the daemon. Compiled out on
         // macOS (the only platform that currently runs btxd), so solo is unchanged.
         #[cfg(windows)]
@@ -6769,6 +6921,164 @@ consensus-validator service.";
         assert!(launch_failure_hint(both)
             .unwrap()
             .contains("another node is already running"));
+    }
+
+    /// The environment easyNode 0.9.2's AppRun gave the live btxd on the 3060
+    /// (2026-12-05), with the extraction folder shortened.
+    fn apprun_env(appdir: &str) -> Vec<(String, String)> {
+        let ld = [
+            "usr/lib/",
+            "usr/lib/i386-linux-gnu/",
+            "usr/lib/x86_64-linux-gnu/",
+            "usr/lib32/",
+            "usr/lib64/",
+            "lib/",
+            "lib/i386-linux-gnu/",
+            "lib/x86_64-linux-gnu/",
+            "lib32/",
+            "lib64/",
+        ]
+        .iter()
+        .map(|e| format!("{appdir}/{e}"))
+        .collect::<Vec<_>>()
+        .join(":");
+        vec![
+            ("APPDIR".into(), appdir.into()),
+            ("LD_LIBRARY_PATH".into(), ld),
+            ("PYTHONHOME".into(), format!("{appdir}/usr/")),
+            (
+                "PYTHONPATH".into(),
+                format!("{appdir}/usr/share/pyshared/:"),
+            ),
+            ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+            ("BTX_MATMUL_BACKEND".into(), "cuda".into()),
+        ]
+    }
+
+    #[test]
+    fn outside_an_appimage_the_engine_environment_is_left_alone() {
+        let env = vec![
+            ("LD_LIBRARY_PATH".to_string(), "/opt/cuda/lib64".to_string()),
+            ("PYTHONHOME".to_string(), "/usr".to_string()),
+        ];
+        assert!(appimage_engine_env(env).is_empty());
+    }
+
+    #[test]
+    fn apprun_search_paths_do_not_reach_the_engine() {
+        let fix = appimage_engine_env(apprun_env("/tmp/appimage_extracted_9e8bbd6a"));
+        assert_eq!(
+            fix,
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), None),
+                ("PYTHONHOME".to_string(), None),
+                ("PYTHONPATH".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entry_the_person_set_survives_the_appimage_cleanup() {
+        let mut env = apprun_env("/tmp/.mount_BTX-Nabc");
+        env[1].1 = format!("/opt/mine/lib:{}:/usr/local/cuda/lib64", env[1].1);
+        let fix = appimage_engine_env(env);
+        assert_eq!(
+            fix[0],
+            (
+                "LD_LIBRARY_PATH".to_string(),
+                Some("/opt/mine/lib:/usr/local/cuda/lib64".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn appimage_cleanup_matches_whole_path_components_only() {
+        // A sibling folder that only shares a prefix is not inside APPDIR.
+        let env = vec![
+            ("APPDIR".to_string(), "/tmp/app".to_string()),
+            (
+                "LD_LIBRARY_PATH".to_string(),
+                "/tmp/app2/lib:/tmp/app/usr/lib".to_string(),
+            ),
+        ];
+        assert_eq!(
+            appimage_engine_env(env),
+            vec![(
+                "LD_LIBRARY_PATH".to_string(),
+                Some("/tmp/app2/lib".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unusable_appdir_changes_nothing() {
+        for appdir in ["", "relative/dir", "/"] {
+            let mut env = apprun_env("/tmp/x");
+            env[0].1 = appdir.to_string();
+            assert!(appimage_engine_env(env).is_empty(), "APPDIR={appdir:?}");
+        }
+    }
+
+    /// `start` is where btxd is spawned, `restart` comes back through it, and
+    /// the cleanup has to be applied there.
+    #[test]
+    fn the_engine_spawn_applies_the_appimage_cleanup() {
+        let src = include_str!("node.rs");
+        let start = src
+            .split("\n    pub async fn start(\n")
+            .nth(1)
+            .and_then(|s| s.split("\n    pub fn child_has_exited(").next())
+            .expect("NodeController::start");
+        assert!(start.contains("engine_search_path_env(btxd, std::env::vars_os())"));
+        assert!(start.find("engine_search_path_env").unwrap() < start.find("cmd.spawn()").unwrap());
+    }
+
+    const ENGINE_BTXD: &str = "/home/u/.local/btx/v0.34.16/linux-x86_64/bin/btxd";
+    const ENGINE_LIB: &str = "/home/u/.local/btx/v0.34.16/linux-x86_64/bin/lib";
+
+    #[test]
+    fn a_persons_library_path_goes_behind_the_engines_own_lib() {
+        let env = vec![(
+            "LD_LIBRARY_PATH".to_string(),
+            "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu".to_string(),
+        )];
+        assert_eq!(
+            engine_search_path_env(Path::new(ENGINE_BTXD), env),
+            vec![(
+                "LD_LIBRARY_PATH".to_string(),
+                Some(format!(
+                    "{ENGINE_LIB}:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
+                ))
+            )]
+        );
+    }
+
+    #[test]
+    fn with_no_library_path_the_engine_environment_is_left_alone() {
+        let btxd = Path::new(ENGINE_BTXD);
+        assert!(engine_search_path_env(btxd, Vec::<(String, String)>::new()).is_empty());
+        let empty = vec![("LD_LIBRARY_PATH".to_string(), "::".to_string())];
+        assert!(engine_search_path_env(btxd, empty).is_empty());
+        let first = vec![(
+            "LD_LIBRARY_PATH".to_string(),
+            format!("{ENGINE_LIB}:/opt/cuda/lib64"),
+        )];
+        assert!(engine_search_path_env(btxd, first).is_empty());
+    }
+
+    #[test]
+    fn inside_an_appimage_only_the_persons_entries_follow_the_engines_lib() {
+        let btxd = Path::new(ENGINE_BTXD);
+        let fix = engine_search_path_env(btxd, apprun_env("/tmp/.mount_BTX-Nabc"));
+        assert_eq!(fix[0], ("LD_LIBRARY_PATH".to_string(), None));
+        let mut env = apprun_env("/tmp/.mount_BTX-Nabc");
+        env[1].1 = format!("/opt/mine/lib:{}:{ENGINE_LIB}", env[1].1);
+        let fix = engine_search_path_env(btxd, env);
+        assert!(fix.contains(&(
+            "LD_LIBRARY_PATH".to_string(),
+            Some(format!("{ENGINE_LIB}:/opt/mine/lib"))
+        )));
+        assert!(fix.contains(&("PYTHONHOME".to_string(), None)));
     }
 
     /// Nothing recognised: quote the engine's own last error line instead of
