@@ -300,6 +300,7 @@ pub fn provision_from_bundle(
         }
         let dst = install_bin.join(&fname);
         std::fs::copy(&src, &dst).map_err(|e| AppError::Process(format!("copy {fname}: {e}")))?;
+        drop_download_mark(&dst);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -750,6 +751,67 @@ pub(crate) fn is_macho(path: &Path) -> bool {
 /// Follows the package layout as-is; symlinks are copied as their target's
 /// contents (std::fs::copy semantics), which is fine for BTX release trees
 /// (they contain none).
+/// Take the macOS download mark (`com.apple.quarantine`) off a file this app
+/// has just installed. `true` when there was one and it is gone now.
+///
+/// WHY. An app that came from a browser carries the mark on every file inside
+/// it, the engine under `Resources/resources/node-pkg` included, and it stays
+/// there after the person has opened the app: opening clears the bundle and
+/// its main binary for launch, not the files beside them. `std::fs::copy`
+/// keeps extended attributes on macOS, so the installed engine carried the
+/// mark too, all 759 files of it. macOS then holds the first run of a marked
+/// btxd, and the first load of a marked library, for a Gatekeeper decision
+/// that nobody is asked for in a way they can answer: btxd hangs and prints
+/// nothing. Measured on macOS 27.2 with the 0.34.16 engine: `btxd --version`
+/// "did not answer in 180 s and was stopped", and first-run setup ended there.
+/// The same package without the mark installs and starts in the same run.
+///
+/// The files are this app's own engine, copied by this app out of its own
+/// bundle, which is what the person opened. The ad-hoc signature the installer
+/// puts on btxd says the same thing to the kernel that this says to
+/// Gatekeeper. Nothing outside the install folder is touched.
+///
+/// Best effort: a mark that cannot be removed leaves the file as it was, and
+/// the version check that follows the copy reports the start that hangs.
+#[cfg(target_os = "macos")]
+pub(crate) fn drop_download_mark(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: both pointers are NUL-terminated and live for the call; the
+    // call writes nothing through them.
+    let rc = unsafe {
+        libc::removexattr(
+            c_path.as_ptr(),
+            DOWNLOAD_MARK.as_ptr(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    // ENOATTR: the file had no mark, which is every file of an app that did
+    // not come from a download.
+    if err.raw_os_error() != Some(libc::ENOATTR) {
+        eprintln!(
+            "[node] could not remove the download mark from {}: {err}",
+            path.display()
+        );
+    }
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn drop_download_mark(_path: &Path) -> bool {
+    false
+}
+
+/// The extended attribute macOS puts on files that arrived from the internet.
+#[cfg(target_os = "macos")]
+const DOWNLOAD_MARK: &std::ffi::CStr = c"com.apple.quarantine";
+
 /// Copy one file over another by REPLACING the directory entry, never by
 /// truncating the file that is there.
 ///
@@ -788,6 +850,8 @@ pub(crate) fn replace_file(from: &Path, to: &Path) -> AppResult<()> {
     // what is already installed and running.
     std::fs::copy(from, &tmp)
         .map_err(|e| AppError::Process(format!("copy {} -> staging: {e}", from.display())))?;
+    // Before the rename, so the path never names a file that still carries it.
+    drop_download_mark(&tmp);
 
     match std::fs::rename(&tmp, to) {
         Ok(()) => Ok(()),
@@ -1459,6 +1523,112 @@ fn expected_btxd_version(bundled_pkg_dir: &Path, install_root: &Path) -> Option<
 
 #[cfg(test)]
 mod tests {
+
+    /// Put the macOS download mark on a file, as a browser does.
+    #[cfg(target_os = "macos")]
+    fn mark_as_downloaded(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let value = b"0181;6755a1b2;Browser;11111111-2222-3333-4444-555555555555";
+        // SAFETY: NUL-terminated names, a buffer of the stated length.
+        let rc = unsafe {
+            libc::setxattr(
+                c_path.as_ptr(),
+                super::DOWNLOAD_MARK.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        assert_eq!(rc, 0, "setxattr: {}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_marked_as_downloaded(path: &std::path::Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: NUL-terminated names; a null buffer of size 0 asks for the
+        // length only.
+        let rc = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                super::DOWNLOAD_MARK.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        rc >= 0
+    }
+
+    /// AN ENGINE INSTALLED FROM A DOWNLOADED APP MUST NOT CARRY THE DOWNLOAD MARK.
+    ///
+    /// The first half is the premise, kept as an assertion so this test says
+    /// so the day it stops being true: a plain `std::fs::copy` carries
+    /// `com.apple.quarantine` across. The second half is the installer's copy
+    /// of a whole package, files in `bin/` and files deep under `lib/` alike,
+    /// because macOS holds the load of a marked library as it holds the run
+    /// of a marked binary.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_installed_engine_does_not_carry_the_download_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        let deep = pkg.join("lib").join("Python.framework").join("Versions");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        let files = [
+            pkg.join("bin").join("btxd"),
+            pkg.join("bin").join("btx-cli"),
+            deep.join("Python"),
+        ];
+        for f in &files {
+            std::fs::write(f, b"engine").unwrap();
+            mark_as_downloaded(f);
+        }
+
+        let plain = dir.path().join("plain-copy");
+        std::fs::copy(&files[0], &plain).unwrap();
+        assert!(
+            is_marked_as_downloaded(&plain),
+            "std::fs::copy no longer carries the mark across; the premise of drop_download_mark changed"
+        );
+
+        let installed = dir.path().join("installed");
+        copy_tree(&pkg, &installed).unwrap();
+        for rel in [
+            "bin/btxd",
+            "bin/btx-cli",
+            "lib/Python.framework/Versions/Python",
+        ] {
+            let f = installed.join(rel);
+            assert_eq!(std::fs::read(&f).unwrap(), b"engine");
+            assert!(
+                !is_marked_as_downloaded(&f),
+                "{rel} still carries the download mark"
+            );
+        }
+        // The package the app carries is left exactly as it was.
+        for f in &files {
+            assert!(is_marked_as_downloaded(f), "the source package was altered");
+        }
+    }
+
+    /// A file without the mark is the usual case and is not an error.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dropping_a_mark_that_is_not_there_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("btxd");
+        std::fs::write(&f, b"engine").unwrap();
+        assert!(!drop_download_mark(&f));
+        mark_as_downloaded(&f);
+        assert!(drop_download_mark(&f));
+        assert!(!is_marked_as_downloaded(&f));
+        assert_eq!(std::fs::read(&f).unwrap(), b"engine");
+    }
 
     /// A RUNNING BINARY MUST SURVIVE ITS OWN UPGRADE.
     ///
