@@ -108,6 +108,19 @@ To be one of the servers wallets use, a node needs the Esplora front
 | `/tx/<txid>/merkle-proof` | `{"block_height":H,"merkle":[…],"pos":P}` | `application/json` | the branch folds into the header's merkle root |
 | `/tx/<txid>/outspend/<vout>` | `{"spent":true,"txid":"…","vin":N,"status":{…}}` or `{"spent":false}` | `application/json` | "spent": fetch the spender and verify it spends the output. "unspent": never proof |
 | `/block/<hash>/header` | the serialized header (182 bytes, 364 hex) | `text/plain` | it hashes to the block hash other operators confirm |
+| `/chain/pq-signing` | `{"mldsa_disable_height":null,"mldsa_relay_window_blocks":960,…,"tip_height":H,"tip_hash":"…"}` | `application/json` | compared across operators; `null` means no switch-off height is set, and is never left out |
+
+**Every swap answer names its tip** (added 2026-12-20, for qID's swap guards,
+which refuse values from two different tips in one call): `X-Btx-Tip-Height`
+and `X-Btx-Tip-Hash`, from one `getblockchaininfo`. The witness reads the tip
+before and after the answer; when a block arrived in between, an answer it
+would have given (200 or 404) becomes `503 the chain moved while this was
+answered; ask again`. `/chain/pq-signing` reads everything in one call. It is
+not an electrs route: electrs has nothing like it. A node older than BTX
+0.34.18 does not report `pq_signing` and answers 503 there. How a wallet uses
+all of this, including the confirmations sum, the three fresh reads before the
+secret goes out and the broadcast rule, is in
+[swap-wallet-witness-guide.md](swap-wallet-witness-guide.md).
 
 Every answer the witness gives as electrs would is **electrs' format byte for
 byte**, and the cases where it deliberately answers differently are listed
