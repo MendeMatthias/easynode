@@ -82,7 +82,7 @@ on:
       btxchain_ref:
         description: "btxchain/btx ref to build (default = NODE_RELEASE_COMMIT)"
         required: false
-        default: "074dac167c26c1e091198f691ed5727817dba88a"
+        default: "6a971bc6190155bb3204bcf7fdac9389916c31a4"
   # Self-service trigger. This workflow is dispatch-only, which means a 50 minute
   # build that everything else pins against can only start from a browser, and a
   # release stalls whenever nobody is at a keyboard. Scoped to a throwaway branch
@@ -806,6 +806,40 @@ jobs:
             Write-Host "embedded CPython is running inside btxd, loaded from $binDir only"
           }
 
+          # From v0.34.18 SwapNet's private storage refuses files owned by
+          # anyone but the token's user (contrib/swapnet/swapnet/private_storage.py,
+          # VAULT_PERMISSIONS). An ELEVATED token creates files owned by the
+          # Administrators group, so on GitHub's runner, which runs elevated,
+          # -swapnet=1 stops at init with exactly that code. A per-user install
+          # runs unelevated, where the check passes (measured on a real Windows
+          # 11 desktop). The refusal is raised by the worker's own Python, so
+          # reaching it proves the embedded runtime started and imported its
+          # modules from the package; anything else is still a failure.
+          $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "elevated token: $elevated"
+
+          function Invoke-SwapnetOn($binDir, [string]$datadir) {
+            $script:node = Start-Node $binDir $datadir @("-swapnet=1")
+            if ($elevated) {
+              if (-not $script:node.WaitForExit(180000)) {
+                Stop-Process -Id $script:node.Id -Force -ErrorAction SilentlyContinue
+                Show-Log $datadir
+                throw "elevated -swapnet=1: btxd neither refused SwapNet nor stopped in 180 s"
+              }
+              $log = Get-Content (Join-Path $datadir "regtest\debug.log") -Raw
+              if ($log -notmatch "SwapNet: startup failed \(SwapNet engine error: Host initialization \(SwapError\) VAULT_PERMISSIONS\)") {
+                Show-Log $datadir
+                throw "elevated -swapnet=1 failed, and not with the known VAULT_PERMISSIONS owner check"
+              }
+              if ($log -match "Python initialization failed") { Show-Log $datadir; throw "the embedded Python did not initialize" }
+              Write-Host "elevated token: SwapNet's Python worker ran and refused with VAULT_PERMISSIONS (upstream owner check), as expected here"
+              return
+            }
+            Wait-Rpc $script:node $binDir $datadir
+            Assert-EmbeddedRuntime $script:node $binDir $datadir
+            Stop-Node $script:node $binDir $datadir
+          }
+
           function Invoke-Case([string]$title, [scriptblock]$body) {
             Write-Host ""
             Write-Host "================ $title"
@@ -863,10 +897,7 @@ jobs:
             Copy-Item -Recurse $pkg $odd
             $bin2 = Join-Path $odd "bin"
             $dd = Join-Path $odd "data"
-            $script:node = Start-Node $bin2 $dd @("-swapnet=1")
-            Wait-Rpc $script:node $bin2 $dd
-            Assert-EmbeddedRuntime $script:node $bin2 $dd
-            Stop-Node $script:node $bin2 $dd
+            Invoke-SwapnetOn $bin2 $dd
           }
 
           # ---- Case 3: -swapnet=1 with another Python in the way.
@@ -876,10 +907,7 @@ jobs:
             $env:PYTHONPATH = "C:\does-not-exist"
             Write-Host "python on PATH: $((Get-Command python -ErrorAction SilentlyContinue).Source)"
             $dd = Join-Path $env:RUNNER_TEMP "btx-smoke-3"
-            $script:node = Start-Node $bin $dd @("-swapnet=1")
-            Wait-Rpc $script:node $bin $dd
-            Assert-EmbeddedRuntime $script:node $bin $dd
-            Stop-Node $script:node $bin $dd
+            Invoke-SwapnetOn $bin $dd
           }
 
           Write-Host ""

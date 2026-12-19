@@ -509,17 +509,59 @@ use crate::state::{
 // engine once. If the engine ever has to move under the same reported version
 // (upstream moves the tag again and we follow), the key takes the commit's
 // short SHA as a qualifier, the `-3013c2c2` shape described above.
-pub const NODE_RELEASE_TAG: &str = "v0.34.16";
+//
+// ── 2026-12-20: v0.34.18, UPSTREAM'S NEXT FINAL, THE ENGINE SWAPNET NEEDS ─────
+//
+// Tag `v0.34.18` = `6a971bc6190155bb3204bcf7fdac9389916c31a4`, GitHub "Latest"
+// since 2026-12-15. ⚠ THE TAG MOVED AGAIN, SO THE SHA IS THE PIN: upstream
+// first published `v0.34.18` at `12d49e6a` (a prerelease, 2026-11-29) and
+// moved it to 6a971bc6 when it made the release final ("swapnet: set the
+// embedded Python prefix on macOS"). Upstream `main` contains it. Not 0.34.19:
+// on 2026-12-20 that is a branch under review (btxchain/btx#1492).
+//
+// Read at the SHA against v0.34.16 (615 commits), 2026-12-19:
+//
+// * One consensus change, a relaxation: 32fe4143 applies the unshield-velocity
+//   cap only to blocks that carry a shielded bundle, so a sync from genesis no
+//   longer stops at 126,979 (#272). A node past that range does not reorg, and
+//   a 0.34.16 node at the tip does not fork from this one. No height, no
+//   checkpoint, no assumeutxo base (newest still 228000, so snapshot_spec()
+//   stays on 219000), PROTOCOL_VERSION 800002, nMLDSADisableHeight INT32_MAX
+//   on every network (so `getblockchaininfo.pq_signing` carries no
+//   `mldsa_disable_height`). No chainstate, block-index or wallet format bump.
+// * `-swapnet` now DEFAULTS TO 1 and a SwapNet start that fails is an init
+//   error. node.rs keeps passing `-swapnet=0` unless the owner switched
+//   SwapNet on. New SwapNet options: -swapnetmode, -swapnetdirectory,
+//   -swapneturl, -swapnetendpoint, -swapnetprivate*. `-autoupdate` is
+//   unchanged (still 1 on mainnet), so the launch keeps `-autoupdate=0`.
+// * Newly fatal: `-acceptstalefeeestimates` off regtest. The app never passes it.
+// * Trusted mirror: attestation requests for a block still validating are no
+//   longer refusal strikes, the per-netgroup budget no longer bans an honest
+//   attestor, and a block index with HAVE_DATA but no file position no longer
+//   aborts a trusted-mode restart. Upstream asks to move the SIGNER FIRST and
+//   to clear stale incident bans on each mirror by hand (`listbanned`,
+//   doc/attestation-refusal-recovery.md).
+// * The SwapNet worker's Python modules moved: upstream tests cryptography
+//   51.0.1 with cffi 2.1.1 (contrib/swapnet/requirements-tested-runtime.txt),
+//   and the three engine builds pin the same.
+// * Not fixed: btxchain/btx#280, so btx_core::twin_freeze stays.
+//
+// Both guards pass on the SHA (check-engine-tag.sh, check-engine-fleet-ready.sh).
+//
+// THE INSTALL KEY IS `v0.34.18`, bare, equal to what btxd reports. No release
+// ever used it, so every install re-provisions on update and fetches the
+// engine once.
+pub const NODE_RELEASE_TAG: &str = "v0.34.18";
 
 /// The exact upstream commit NODE_RELEASE_TAG names: the commit upstream's
-/// tag `v0.34.16` pointed at on 2026-11-25, AFTER upstream moved that tag once
-/// (from `d27530af`). Kept set although the key is itself an upstream tag, so
+/// tag `v0.34.18` pointed at on 2026-12-20, AFTER upstream moved that tag once
+/// (from `12d49e6a`). Kept set although the key is itself an upstream tag, so
 /// the guards, `engine_pin_ref` and the engine build workflows check out a SHA
 /// that cannot move under us, and the CI artifacts are named for the commit
 /// (`btxd-<os>-<sha>`), which is what the installer workflows' identity checks
 /// compare. A re-tag does not move this by itself, as 0.34.16 showed; re-run
 /// both guards on the new commit and choose a new key.
-pub const NODE_RELEASE_COMMIT: &str = "074dac167c26c1e091198f691ed5727817dba88a";
+pub const NODE_RELEASE_COMMIT: &str = "6a971bc6190155bb3204bcf7fdac9389916c31a4";
 
 /// The pinned assumeutxo snapshot this app bootstraps from: height 219000,
 /// [`btx_core::snapshot::v0_34_9_spec`], pinned from upstream's manifest and
@@ -12974,6 +13016,10 @@ mod tests {
             // carries is still 228000, and the pin stays on 219000 for the
             // same reasons as on 0.34.12.
             "v0.34.16" => 219_000,
+            // Adds no base: chainparams.cpp at 6a971bc6 is byte-identical to
+            // 074dac16 (`git diff 074dac16 6a971bc6 -- src/kernel/` is empty).
+            // The newest base is still 228000, and the pin stays on 219000.
+            "v0.34.18" => 219_000,
             other => panic!(
                 "no record of the assumeutxo bases {other} carries: read `git show \
                  {other}:src/kernel/chainparams.cpp` (m_assumeutxo_data), add its row \
