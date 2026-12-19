@@ -56,6 +56,7 @@ ROUTES:
     GET /signers/recent               GET /tx/<txid>/merkle-proof
                                       GET /tx/<txid>/outspend/<vout>
                                       GET /block/<hash>/header
+                                      GET /chain/pq-signing
 
 OPTIONS:
     --datadir <path>       the node's data directory, holding its .cookie
@@ -70,7 +71,9 @@ OPTIONS:
                            peers and still say unspent or not confirmed
                            (default 3, at most 12). More slack answers more
                            often, and can miss a spend in the blocks it trails;
-                           every swap answer says the lag in X-Btx-Blocks-Behind
+                           every swap answer says the lag in X-Btx-Blocks-Behind,
+                           and the tip it was read at in X-Btx-Tip-Height and
+                           X-Btx-Tip-Hash
     -h, --help             this
 
 A pruned node can serve all of these: pruning discards block data, not the

@@ -289,11 +289,19 @@ pub enum WitnessRoute {
     TxOutspend(Id, u32),
     /// `GET /block/<hash>/header` — the serialized header, lowercase hex.
     BlockHeader(Id),
+    /// `GET /chain/pq-signing` — the node's `pq_signing` state, with the
+    /// ML-DSA switch-off height as an explicit `null` when none is set. See
+    /// `answer_pq_signing`.
+    PqSigning,
 }
 
 impl WitnessRoute {
-    /// The five swap routes, which exist only when the server was started
-    /// with a swap index.
+    /// The swap routes, which exist only when the server was started with a
+    /// swap index: the five transaction and header routes, and the
+    /// post-quantum signing state a swap wallet checks before it locks coins.
+    /// The last needs no index; it lives with the others because only a swap
+    /// wallet asks it, and a witness that does not serve swaps should not
+    /// answer half of what one needs.
     pub fn is_swap(&self) -> bool {
         matches!(
             self,
@@ -302,6 +310,7 @@ impl WitnessRoute {
                 | WitnessRoute::TxMerkleProof(_)
                 | WitnessRoute::TxOutspend(..)
                 | WitnessRoute::BlockHeader(_)
+                | WitnessRoute::PqSigning
         )
     }
 }
@@ -385,6 +394,7 @@ pub fn route(method: &str, path: &str) -> Option<WitnessRoute> {
             Some(WitnessRoute::TxOutspend(parse_id(t)?, parse_vout(v)?))
         }
         ["", "block", h, "header"] => parse_id(h).map(WitnessRoute::BlockHeader),
+        ["", "chain", "pq-signing"] => Some(WitnessRoute::PqSigning),
         _ => None,
     }
 }
@@ -475,6 +485,43 @@ pub struct Reply {
     /// How far the node trails its outbound peers, when known: sent as
     /// `X-Btx-Blocks-Behind` (see `BLOCKS_BEHIND_HEADER`).
     pub behind: Option<u64>,
+    /// The node's tip the whole answer was read at, when one tip held for all
+    /// of it: sent as `X-Btx-Tip-Height` and `X-Btx-Tip-Hash` (see
+    /// `answer_swap_at_one_tip`).
+    pub tip: Option<Tip>,
+}
+
+/// A node's active tip, read in one call (`getblockchaininfo`, which reads
+/// `blocks` and `bestblockhash` under one lock in btxd), so the height and the
+/// hash always name the same block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tip {
+    pub height: u64,
+    /// 64 lowercase hex characters, checked: it goes into a response header.
+    pub hash: String,
+}
+
+/// The response headers that name the tip a swap answer was read at.
+pub const TIP_HEIGHT_HEADER: &str = "X-Btx-Tip-Height";
+pub const TIP_HASH_HEADER: &str = "X-Btx-Tip-Hash";
+
+/// Said instead of an answer whose node reads straddled a new block.
+pub const TIP_MOVED: &str = "the chain moved while this was answered; ask again";
+
+/// The tip in a `getblockchaininfo` answer, if it is well formed.
+fn tip_of(info: &Value) -> Option<Tip> {
+    let height = info.get("blocks").and_then(Value::as_u64)?;
+    let hash = info.get("bestblockhash").and_then(Value::as_str)?;
+    (hash.len() == 64 && is_lower_hex(hash)).then(|| Tip {
+        height,
+        hash: hash.to_string(),
+    })
+}
+
+/// Read the node's tip. A malformed answer is an error, like no answer.
+async fn read_tip(rpc: &dyn Rpc) -> Result<Tip, AppError> {
+    let info = rpc.call("getblockchaininfo", json!([])).await?;
+    tip_of(&info).ok_or_else(|| AppError::Decode("getblockchaininfo: no usable tip".into()))
 }
 
 /// electrs' content types, exactly: `application/json` for the JSON routes,
@@ -488,6 +535,7 @@ fn reply(status: u16, content_type: &'static str, body: impl Into<String>) -> Re
         content_type,
         body: body.into(),
         behind: None,
+        tip: None,
     }
 }
 
@@ -615,8 +663,143 @@ pub async fn answer_swap(rpc: &dyn Rpc, index: &SwapIndex, r: WitnessRoute) -> R
         WitnessRoute::TxMerkleProof(t) => answer_merkle_proof(rpc, index, &t).await,
         WitnessRoute::TxOutspend(t, v) => answer_outspend(rpc, index, &t, v).await,
         WitnessRoute::BlockHeader(h) => answer_header(rpc, &h).await,
+        WitnessRoute::PqSigning => answer_pq_signing(rpc).await,
         _ => reply(500, TEXT, "not a swap route"),
     }
+}
+
+/// Answer a swap route, and say which tip of the node it was read at.
+///
+/// A swap wallet refuses values taken from two different tips in one decision
+/// (qID's guards do), so every swap answer names its tip. One answer is
+/// several node calls, though, and a block can arrive between them. So the tip
+/// is read before and after the answer: when both reads name the same block,
+/// every call in between was made while that block was the tip, and the
+/// answer carries it. When they differ, an answer the node gave (200 or 404)
+/// is replaced by a 503 `TIP_MOVED`: one more request costs the wallet a few
+/// milliseconds, and a value from the wrong side of a block can cost it a
+/// swap. A refusal stays the refusal it was, without a tip it was not read
+/// at.
+///
+/// After a failure (500, or a 503 such as "the mempool cannot be read") the
+/// node is not asked again, as before: on a hung btxd that would hold the
+/// request slot twice as long (see `MAX_INFLIGHT`).
+///
+/// `/chain/pq-signing` reads everything it says in one call, so it needs no
+/// second read.
+pub async fn answer_swap_at_one_tip(rpc: &dyn Rpc, index: &SwapIndex, r: WitnessRoute) -> Reply {
+    let answered = |got: &Reply| matches!(got.status, 200 | 404);
+    if r == WitnessRoute::PqSigning {
+        let mut got = answer_pq_signing(rpc).await;
+        if let (true, Some(h)) = (answered(&got), got.tip.as_ref().map(|t| t.height)) {
+            got.behind = peers_behind(rpc, h).await;
+        }
+        return got;
+    }
+    let before = match read_tip(rpc).await {
+        Ok(t) => t,
+        Err(e) => return node_failed("getblockchaininfo", &e),
+    };
+    let mut got = answer_swap(rpc, index, r).await;
+    if !answered(&got) && got.behind.is_none() {
+        return got;
+    }
+    let after = match read_tip(rpc).await {
+        Ok(t) => t,
+        Err(e) => return node_failed("getblockchaininfo", &e),
+    };
+    if after != before {
+        if answered(&got) {
+            return reply(503, TEXT, TIP_MOVED);
+        }
+        return got;
+    }
+    if got.behind.is_none() {
+        got.behind = peers_behind(rpc, after.height).await;
+    }
+    got.tip = Some(after);
+    got
+}
+
+/// Said instead of the ML-DSA state by a node that does not report it.
+pub const PQ_SIGNING_UNREPORTED: &str =
+    "this node does not report its post-quantum signing state (BTX 0.34.18 or later does)";
+
+/// `/chain/pq-signing`: when ML-DSA signatures stop being accepted, as JSON.
+///
+/// btxd's `getblockchaininfo` carries `pq_signing` (BTX 0.34.18 and later),
+/// and leaves `mldsa_disable_height` OUT when no switch-off height is set,
+/// which is the case on every network today. A swap wallet that feeds qID must
+/// pass `null` for "none": qID refuses a missing or undefined field
+/// (`bad_chain_state`), so a wallet that copied the field as it came would
+/// pass on regtest, where a height is set, and be refused on mainnet. This
+/// route does the copy once, the right way: absent becomes an explicit
+/// `null`, never a missing key. `mldsa_mempool_cutoff_height` follows the
+/// same rule.
+///
+/// A node that does not report `pq_signing` at all answers 503: `null` there
+/// would claim "no height is set", which this node cannot know.
+///
+/// Everything comes from one `getblockchaininfo`, so the tip it names is the
+/// tip the state was read at.
+pub async fn answer_pq_signing(rpc: &dyn Rpc) -> Reply {
+    let info = match rpc.call("getblockchaininfo", json!([])).await {
+        Ok(v) => v,
+        Err(e) => return node_failed("getblockchaininfo", &e),
+    };
+    let Some(tip) = tip_of(&info) else {
+        return reply(500, TEXT, "the node returned a malformed tip");
+    };
+    match pq_signing_json(&info, &tip) {
+        Ok(body) => Reply {
+            tip: Some(tip),
+            ..reply(200, JSON, body)
+        },
+        Err(refusal) => refusal,
+    }
+}
+
+/// The body of `/chain/pq-signing`. Pure, so the null rule is tested.
+fn pq_signing_json(info: &Value, tip: &Tip) -> Result<String, Reply> {
+    let malformed = || reply(500, TEXT, "the node returned a malformed pq_signing state");
+    let Some(pq) = info.get("pq_signing").and_then(Value::as_object) else {
+        return Err(reply(503, TEXT, PQ_SIGNING_UNREPORTED));
+    };
+    // A height or null: absent and null both mean "none is set".
+    let height_or_null = |key: &str| -> Result<Value, Reply> {
+        match pq.get(key) {
+            None | Some(Value::Null) => Ok(Value::Null),
+            Some(v) => v.as_u64().map(|h| json!(h)).ok_or_else(malformed),
+        }
+    };
+    let disable = height_or_null("mldsa_disable_height")?;
+    let cutoff = height_or_null("mldsa_mempool_cutoff_height")?;
+    let window = pq
+        .get("mldsa_relay_window_blocks")
+        .and_then(Value::as_u64)
+        .ok_or_else(malformed)?;
+    let mut out = json!({
+        "tip_height": tip.height,
+        "tip_hash": tip.hash,
+        "next_block_height": tip.height + 1,
+        "mldsa_disable_height": disable,
+        "mldsa_relay_window_blocks": window,
+        "mldsa_mempool_cutoff_height": cutoff,
+    });
+    // Copied when the node reports them, with their type checked; never made up.
+    for (key, is_bool) in [
+        ("mldsa_mempool_allowed", true),
+        ("slhdsa_fips205_required", true),
+        ("slhdsa_fips205_height", false),
+    ] {
+        match pq.get(key) {
+            None => {}
+            Some(v) if is_bool && v.is_boolean() => out[key] = v.clone(),
+            Some(v) if !is_bool && v.as_u64().is_some() => out[key] = v.clone(),
+            Some(_) => return Err(malformed()),
+        }
+    }
+    Ok(out.to_string())
 }
 
 /// `/tx/<txid>/status`: confirmed (from the index, re-checked against the
@@ -1060,11 +1243,10 @@ fn peers_agree(peers: &Value, blocks: u64, max_behind: u32) -> CaughtUp {
     }
 }
 
-/// How far the node trails its outbound peers, for the header on an answer
-/// that did not need the full check. `None` if the node could not be asked.
-async fn blocks_behind(rpc: &dyn Rpc) -> Option<u64> {
-    let info = rpc.call("getblockchaininfo", json!([])).await.ok()?;
-    let blocks = info.get("blocks").and_then(Value::as_u64)?;
+/// How far a node at `blocks` trails its outbound peers, for the header on an
+/// answer that did not need the full check. `None` if the node could not be
+/// asked.
+async fn peers_behind(rpc: &dyn Rpc, blocks: u64) -> Option<u64> {
     let peers = rpc.call("getpeerinfo", json!([])).await.ok()?;
     peers_agree(&peers, blocks, 0).behind
 }
@@ -1249,25 +1431,14 @@ async fn serve_one(
         Ok(r) => match r {
             Some(r) if r.is_swap() => match &index {
                 Some(index) => {
-                    let got = answer_swap(rpc.as_ref(), index, r).await;
-                    content_type = got.content_type;
                     // Every swap answer says how far the node trails its
-                    // peers, so a wallet can hold it to a stricter rule.
-                    // Looked up only for an answer the node gave (200 or
-                    // 404). After a failure (500, or a 503 such as "the
-                    // mempool cannot be read") a node that has just failed
-                    // must not be asked twice more: on a hung btxd that would
-                    // double how long the slot is held (see MAX_INFLIGHT).
-                    let behind = match got.behind {
-                        Some(b) => Some(b),
-                        None if matches!(got.status, 200 | 404) => {
-                            blocks_behind(rpc.as_ref()).await
-                        }
-                        None => None,
-                    };
-                    if let Some(b) = behind {
-                        extra = format!("{BLOCKS_BEHIND_HEADER}: {b}\r\n");
-                    }
+                    // peers, so a wallet can hold it to a stricter rule, and
+                    // which tip it was read at, so a wallet can refuse values
+                    // from two tips. See `answer_swap_at_one_tip` for when
+                    // each is looked up.
+                    let got = answer_swap_at_one_tip(rpc.as_ref(), index, r).await;
+                    content_type = got.content_type;
+                    extra = swap_headers(&got);
                     (got.status, got.body)
                 }
                 // Started without a swap index: these routes do not exist.
@@ -1308,6 +1479,23 @@ async fn serve_one(
         finish(&mut stream).await;
     })
     .await;
+}
+
+/// The extra response headers of a swap answer: the lag and the tip, each
+/// only when known. Both values are numbers or checked lowercase hex, so
+/// nothing a node returns can add a header line of its own.
+fn swap_headers(got: &Reply) -> String {
+    let mut extra = String::new();
+    if let Some(b) = got.behind {
+        extra.push_str(&format!("{BLOCKS_BEHIND_HEADER}: {b}\r\n"));
+    }
+    if let Some(t) = &got.tip {
+        extra.push_str(&format!(
+            "{TIP_HEIGHT_HEADER}: {}\r\n{TIP_HASH_HEADER}: {}\r\n",
+            t.height, t.hash
+        ));
+    }
+    extra
 }
 
 /// A running witness server. `stop()` ends it, and so does dropping it.
@@ -2102,6 +2290,12 @@ mod tests {
         /// When this block's header bytes are read, the active block at its
         /// height is replaced by the second hash (a reorg between two calls).
         reorg_on_header_read: Option<(String, String)>,
+        /// `pq_signing` in `getblockchaininfo`; `None` leaves the field out,
+        /// as an engine older than 0.34.18 does.
+        pq_signing: Option<Value>,
+        /// When this method is next called, a new block becomes the tip
+        /// (a block arriving in the middle of an answer).
+        new_block_on: Option<String>,
     }
 
     struct ChainNode(std::sync::Mutex<ChainState>);
@@ -2167,6 +2361,10 @@ mod tests {
         async fn call(&self, method: &str, p: Value) -> AppResult<Value> {
             let mut st = self.0.lock().unwrap();
             st.calls.push(method.to_string());
+            if st.new_block_on.as_deref() == Some(method) {
+                st.new_block_on = None;
+                st.active.push("ab".repeat(32));
+            }
             let s = |i: usize| p[i].as_str().unwrap_or("").to_string();
             match method {
                 "getblockchaininfo" => {
@@ -2174,14 +2372,19 @@ mod tests {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap()
                         .as_secs() as i64;
-                    Ok(json!({
+                    let mut info = json!({
                         "blocks": st.tip(), "headers": st.tip() + st.headers_ahead,
+                        "bestblockhash": st.active.last().unwrap(),
                         "pruned": true, "pruneheight": st.pruned_below,
                         "initialblockdownload": st.ibd,
                         "behind_best_header": st.behind,
                         "time": now - st.tip_age,
                         "mediantime": now - st.tip_age - 540,
-                    }))
+                    });
+                    if let Some(pq) = &st.pq_signing {
+                        info["pq_signing"] = pq.clone();
+                    }
+                    Ok(info)
                 }
                 "getpeerinfo" => {
                     let tip = st.tip() as i64;
@@ -3303,6 +3506,7 @@ mod tests {
             format!("/tx/{t}/merkle-proof"),
             format!("/tx/{t}/outspend/0"),
             format!("/block/{h}/header"),
+            "/chain/pq-signing".to_string(),
         ] {
             assert_eq!(fetch(s.addr, &p).await.0, 404, "{p}");
         }
@@ -3391,5 +3595,233 @@ mod tests {
             assert_eq!(route(m, &format!("/tx/{t}/status")), None, "{m}");
             assert_eq!(route(m, &format!("/block/{t}/header")), None, "{m}");
         }
+    }
+
+    // ── the tip a swap answer was read at, and the post-quantum state ───────
+
+    /// Status, content type, body, and the three X-Btx headers of a swap
+    /// answer: lag, tip height, tip hash.
+    async fn fetch_swap(
+        addr: SocketAddr,
+        path: &str,
+    ) -> (u16, String, Option<String>, Option<String>, Option<String>) {
+        let raw = ask(addr, &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n")).await;
+        let (head, body) = raw.split_once("\r\n\r\n").expect("a head");
+        let field = |name: &str| {
+            head.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                .map(str::to_string)
+        };
+        (
+            head[9..12].parse().unwrap(),
+            body.to_string(),
+            field(BLOCKS_BEHIND_HEADER),
+            field(TIP_HEIGHT_HEADER),
+            field(TIP_HASH_HEADER),
+        )
+    }
+
+    /// Every swap answer the node gave, found or not, names the tip it was
+    /// read at; the hash routes, which are not swap routes, do not.
+    #[tokio::test]
+    async fn every_swap_answer_names_the_tip_it_was_read_at() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let s = serve(node.clone()).await;
+        wait_ready(&s, 288860).await;
+        let tip = node.with(|st| st.active[2].clone());
+        let t0 = "37f03c45f1ecf44b91b52c9b5ff7debc5067cf1669e0ab714b35ad3c35354fb5";
+        let unknown = "5555555555555555555555555555555555555555555555555555555555555555";
+        for (p, code) in [
+            (format!("/tx/{t0}/status"), 200),
+            (format!("/tx/{t0}/merkle-proof"), 200),
+            (format!("/tx/{t0}/outspend/7"), 200),
+            (format!("/block/{tip}/header"), 200),
+            (format!("/tx/{unknown}/status"), 404),
+            (format!("/tx/{unknown}/hex"), 404),
+        ] {
+            let r = fetch_swap(s.addr, &p).await;
+            assert_eq!(r.0, code, "{p}: {r:?}");
+            assert_eq!(r.3.as_deref(), Some("288860"), "{p}");
+            assert_eq!(r.4.as_deref(), Some(tip.as_str()), "{p}");
+            assert_eq!(r.2.as_deref(), Some("0"), "{p}: the lag is still said");
+        }
+        let r = fetch_swap(s.addr, "/block-height/288859").await;
+        assert_eq!((r.0, &r.3, &r.4), (200, &None, &None), "{r:?}");
+        let r = fetch_swap(s.addr, "/blocks/tip/height").await;
+        assert_eq!((r.0, &r.3, &r.4), (200, &None, &None), "{r:?}");
+    }
+
+    /// A block that arrives while an answer is being read makes the answer a
+    /// mix of two tips: refused with TIP_MOVED and no tip header, never
+    /// served as if it were one.
+    #[tokio::test]
+    async fn an_answer_that_straddles_a_new_block_is_refused() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let s = serve(node.clone()).await;
+        wait_ready(&s, 288860).await;
+        let pending = "8888888888888888888888888888888888888888888888888888888888888888";
+        node.with(|st| {
+            st.mempool
+                .insert(pending.into(), json!({"hex": "00", "vin": []}))
+        });
+        let p = format!("/tx/{pending}/status");
+        let r = fetch_swap(s.addr, &p).await;
+        assert_eq!((r.0, r.1.as_str()), (200, UNCONFIRMED_JSON), "{r:?}");
+        node.with(|st| st.new_block_on = Some("getmempoolentry".into()));
+        let r = fetch_swap(s.addr, &p).await;
+        assert_eq!((r.0, r.1.as_str()), (503, TIP_MOVED), "{r:?}");
+        assert_eq!((r.3, r.4), (None, None));
+    }
+
+    /// Case J3 of the SwapNet tests: a watchtower that could not see the
+    /// mempool sent a refund that replaced the taker's claim. A witness must
+    /// show a claim that waits only in the mempool: `outspend` names it, and
+    /// `/hex` serves its bytes, which carry the secret. Both name one tip.
+    #[tokio::test]
+    async fn a_claim_waiting_only_in_the_mempool_is_named_and_its_bytes_served() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let s = serve(node.clone()).await;
+        wait_ready(&s, 288860).await;
+        let tip = node.with(|st| st.active[2].clone());
+        // The lock: an output in the window, unspent so far.
+        let lock = "37f03c45f1ecf44b91b52c9b5ff7debc5067cf1669e0ab714b35ad3c35354fb5";
+        let r = fetch_swap(s.addr, &format!("/tx/{lock}/outspend/1")).await;
+        assert_eq!((r.0, r.1.as_str()), (200, UNSPENT_JSON), "{r:?}");
+        // The claim reaches the mempool, and no block: its witness holds the
+        // preimage (here the bytes 5ec7e7..., any lowercase hex will do).
+        let claim = "c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1c1a1";
+        let claim_hex = format!("02000000000101{lock}0100000000{}", "5ec7e7".repeat(11));
+        node.with(|st| {
+            st.mempool.insert(
+                claim.into(),
+                json!({"hex": claim_hex, "vin": [{"txid": lock, "vout": 1}]}),
+            )
+        });
+        let r = fetch_swap(s.addr, &format!("/tx/{lock}/outspend/1")).await;
+        assert_eq!(
+            (r.0, r.1.clone()),
+            (
+                200,
+                format!(
+                    r#"{{"spent":true,"txid":"{claim}","vin":0,"status":{{"confirmed":false}}}}"#
+                )
+            ),
+            "the pending claim is named"
+        );
+        assert_eq!(
+            (r.3.as_deref(), r.4.as_deref()),
+            (Some("288860"), Some(tip.as_str()))
+        );
+        let r = fetch_swap(s.addr, &format!("/tx/{claim}/hex")).await;
+        assert_eq!((r.0, r.1.as_str()), (200, claim_hex.as_str()), "its bytes");
+        assert_eq!(
+            (r.3.as_deref(), r.4.as_deref()),
+            (Some("288860"), Some(tip.as_str()))
+        );
+        let r = fetch_swap(s.addr, &format!("/tx/{claim}/status")).await;
+        assert_eq!((r.0, r.1.as_str()), (200, UNCONFIRMED_JSON));
+    }
+
+    fn info_with(pq: Option<Value>) -> Value {
+        let mut v = json!({"blocks": 300000, "bestblockhash": "ab".repeat(32)});
+        if let Some(pq) = pq {
+            v["pq_signing"] = pq;
+        }
+        v
+    }
+
+    /// The null rule: no switch-off height is `"mldsa_disable_height": null`,
+    /// present and null, never a missing key; a set height is a number; a
+    /// node that does not report the state at all is a 503, not a null.
+    #[test]
+    fn the_switch_off_height_is_null_when_none_is_set_and_never_absent() {
+        let tip = tip_of(&info_with(None)).unwrap();
+        // BTX 0.34.18 on mainnet today: the height is left out.
+        let today = json!({"mldsa_relay_window_blocks": 960, "mldsa_mempool_allowed": true,
+                           "slhdsa_fips205_height": 0, "slhdsa_fips205_required": true});
+        let body: Value =
+            serde_json::from_str(&pq_signing_json(&info_with(Some(today)), &tip).unwrap()).unwrap();
+        let o = body.as_object().unwrap();
+        assert!(o.contains_key("mldsa_disable_height"), "{body}");
+        assert!(o["mldsa_disable_height"].is_null(), "{body}");
+        assert!(o["mldsa_mempool_cutoff_height"].is_null(), "{body}");
+        assert_eq!(o["mldsa_relay_window_blocks"], json!(960));
+        assert_eq!(o["tip_height"], json!(300000));
+        assert_eq!(o["tip_hash"], json!("ab".repeat(32)));
+        assert_eq!(o["next_block_height"], json!(300001));
+        assert_eq!(o["mldsa_mempool_allowed"], json!(true));
+        assert_eq!(o["slhdsa_fips205_required"], json!(true));
+        // An explicit null from a node reads the same way.
+        let null = json!({"mldsa_disable_height": null, "mldsa_relay_window_blocks": 960});
+        let body: Value =
+            serde_json::from_str(&pq_signing_json(&info_with(Some(null)), &tip).unwrap()).unwrap();
+        assert!(body["mldsa_disable_height"].is_null());
+        // A height that is set (regtest, or a future mainnet decision).
+        let set = json!({"mldsa_disable_height": 400000, "mldsa_relay_window_blocks": 960,
+                         "mldsa_mempool_cutoff_height": 399040});
+        let body: Value =
+            serde_json::from_str(&pq_signing_json(&info_with(Some(set)), &tip).unwrap()).unwrap();
+        assert_eq!(body["mldsa_disable_height"], json!(400000));
+        assert_eq!(body["mldsa_mempool_cutoff_height"], json!(399040));
+        // An engine without pq_signing (0.34.16): unknown, not "none".
+        let r = pq_signing_json(&info_with(None), &tip).unwrap_err();
+        assert_eq!((r.status, r.body.as_str()), (503, PQ_SIGNING_UNREPORTED));
+        // Malformed values are refused, never passed on.
+        for bad in [
+            json!({"mldsa_disable_height": "400000", "mldsa_relay_window_blocks": 960}),
+            json!({"mldsa_disable_height": -1, "mldsa_relay_window_blocks": 960}),
+            json!({"mldsa_disable_height": 400000}),
+            json!({"mldsa_relay_window_blocks": 960, "mldsa_mempool_allowed": "yes"}),
+            json!("not an object"),
+        ] {
+            let r = pq_signing_json(&info_with(Some(bad.clone())), &tip).unwrap_err();
+            assert_eq!(r.status, if bad.is_object() { 500 } else { 503 }, "{bad}");
+        }
+        // A malformed tip never becomes a header.
+        for bad in [
+            json!({"blocks": 1, "bestblockhash": "AB".repeat(32)}),
+            json!({"blocks": 1, "bestblockhash": "ab".repeat(31)}),
+            json!({"blocks": 1, "bestblockhash": format!("{}\r\nX: y", "ab".repeat(30))}),
+            json!({"bestblockhash": "ab".repeat(32)}),
+        ] {
+            assert_eq!(tip_of(&bad), None, "{bad}");
+        }
+    }
+
+    /// The route, served: the state and the tip it was read at, in the body
+    /// and in the headers, from one node call; 503 from an older engine.
+    #[tokio::test]
+    async fn pq_signing_is_served_with_its_tip() {
+        let node = Arc::new(ChainNode::from_fixture(&[288858, 288859, 288860]));
+        let s = serve(node.clone()).await;
+        wait_ready(&s, 288860).await;
+        let tip = node.with(|st| st.active[2].clone());
+        let r = fetch_swap(s.addr, "/chain/pq-signing").await;
+        assert_eq!((r.0, r.1.as_str()), (503, PQ_SIGNING_UNREPORTED), "{r:?}");
+        node.with(|st| st.pq_signing = Some(json!({"mldsa_relay_window_blocks": 960})));
+        let r = fetch_swap(s.addr, "/chain/pq-signing").await;
+        assert_eq!(r.0, 200, "{r:?}");
+        let body: Value = serde_json::from_str(&r.1).unwrap();
+        assert!(body["mldsa_disable_height"].is_null(), "{body}");
+        assert_eq!(body["tip_height"], json!(288860));
+        assert_eq!(body["tip_hash"], json!(tip));
+        assert_eq!(
+            (r.3.as_deref(), r.4.as_deref()),
+            (Some("288860"), Some(tip.as_str()))
+        );
+        assert_eq!(r.2.as_deref(), Some("0"));
+        assert_eq!(
+            route("GET", "/chain/pq-signing"),
+            Some(WitnessRoute::PqSigning)
+        );
+        for p in [
+            "/chain/pq-signing/",
+            "/chain/pq-signing?x=1",
+            "/chain/PQ-signing",
+            "/chain",
+        ] {
+            assert_eq!(route("GET", p), None, "{p}");
+        }
+        assert_eq!(route("POST", "/chain/pq-signing"), None);
     }
 }
