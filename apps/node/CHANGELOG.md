@@ -19,6 +19,40 @@ root).
   browsers), so a
   wallet can hold it to a stricter rule; and a wallet must take "unspent" from
   its quorum of witnesses, never from one. Every other check is unchanged.
+- **SwapNet switch in Settings (off unless you switch it on).** "Nothing
+  spends without your mandate. SwapNet locks wallet coins only when it funds
+  a swap you approved." Off, every launch still passes `-swapnet=0`. On, the
+  node starts with `-swapnet=1`, `-swapnetwallet=<this app's wallet>` and
+  `-swapnetmode=taker` (0.34.17+ engines; 0.34.16 has no modes), and never
+  with `-swapneturl`, `-swapnetendpoint` or `-swapnetdirectory`, so this node
+  publishes no contact. No migration turns it on, and it is refused on a node
+  that signs blocks for mirrors (the swarm's gate).
+  - **Recovery near an ML-DSA switch-off height.** When
+    `getblockchaininfo.pq_signing.mldsa_disable_height` is set and the tip
+    plus the longest SwapNet BTX lock (2,094 blocks with upstream's default
+    policy) plus `mldsa_relay_window_blocks` reaches it, the node starts in
+    `-swapnetmode=recovery` and the card says why. The field is absent on
+    every network today, which means taker. Decided at each start from the
+    last `pq_signing` the app read (every five minutes while the node runs),
+    so a height that comes into reach while the node runs takes effect at its
+    next start.
+  - **A SwapNet start that fails no longer stops the node.** btxd's "SwapNet
+    could not start (...)" is caught: SwapNet is held back (the switch is
+    never flipped), the node starts again without it, the restarts for that
+    cause stop, and the card says SwapNet could not start, with SwapNet's own
+    reason, and that turning it off and on in Settings tries again.
+  - **The card** shows BTX/BTC and BTX/LTC only (BTX/ETH and BTX/BNB stay
+    hidden while btxchain/btx#1064 is open; display only, SwapNet's asset
+    policy is not changed), and the mode, peers and wallet warning from
+    `getswapnetworkinfo` while SwapNet runs.
+  - **Your swap keys are kept.** SwapNet's `swapnet/` folder (`state.sqlite`,
+    `vault.key`, `vault.key.dpapi` on Windows, `foreign-vault.json`) and
+    `shared-p2p/` are never touched by Remove node data, Fast-forward or the
+    read-block repair. The card says where they are and to back them up with
+    the wallet; on Windows the vault key is DPAPI-protected and only the same
+    Windows user on the same computer can restore it.
+  - **Windows** has one hook (`SWAPNET_SWITCH_ON_WINDOWS`) that greys the
+    switch out there; it is enabled.
 
 ## [0.9.2] - 2026-11-28 · linux + windows (no mac build; the mac stays on the version it has)
 

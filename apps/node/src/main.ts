@@ -60,6 +60,7 @@ import {
 import { contributionView } from "./contribution";
 import { explorerRow } from "./feature-rows";
 import { type SwarmCard, swarmResultStillApplies, swarmView } from "./swarm-card";
+import { type SwapnetCard, swapnetView } from "./swapnet-card";
 import { type VisualMode, announceChange, headline, waitingLine } from "./headline";
 import { initOverlayKeys } from "./overlay-keys";
 import { mountPowerCore } from "./power-core";
@@ -1168,6 +1169,7 @@ function renderStatus(status: NodeStatusInfo) {
   reflectFollowRow(status);
   // Asked only while Settings is on screen, and at most every 15 seconds.
   if ($("swarm-toggle").getClientRects().length > 0) void refreshSwarm();
+  if ($("swapnet-toggle").getClientRects().length > 0) void refreshSwapnet();
 
   // Record the gap on every poll while the node runs, so the wording below
   // can tell a closing gap from a pinned one, and a syncing node that adds
@@ -1473,6 +1475,7 @@ $("settings-btn").addEventListener("click", async () => {
     reflectSnapshotServeRow(lastStatus);
   }
   void refreshSwarm(true);
+  void refreshSwapnet(true);
   // The preflight is a question about the machine, so it is asked when the
   // panel opens rather than on the status poll: it reads the conf, the node
   // and the disk, and none of that changes second to second.
@@ -2337,6 +2340,72 @@ $<HTMLInputElement>("swarm-toggle").addEventListener("change", async (e) => {
   swarmResultState = null;
   box.disabled = false;
   void refreshSwarm(true);
+});
+
+// The SwapNet row and card (swapnet-card.ts), on the same slow clock as the
+// swarm's: one question to the node, asked only while SwapNet runs.
+let swapnetAsked = 0;
+async function refreshSwapnet(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - swapnetAsked < 15_000) return;
+  swapnetAsked = now;
+  try {
+    reflectSwapnet(await invoke<SwapnetCard>("swapnet_status"));
+  } catch {
+    // The row keeps what it last showed; the next ask replaces it.
+  }
+}
+
+// The card's state when the message under the switch appeared; the message
+// goes once the card moves on.
+let swapnetResultState: SwapnetCard["state"] | null = null;
+
+function reflectSwapnet(card: SwapnetCard): void {
+  const result = $("swapnet-result");
+  if (!result.hidden) {
+    if (swapnetResultState === null) {
+      swapnetResultState = card.state;
+    } else if (swapnetResultState !== card.state) {
+      result.hidden = true;
+      result.textContent = "";
+      swapnetResultState = null;
+    }
+  }
+  const view = swapnetView(card);
+  const t = $<HTMLInputElement>("swapnet-toggle");
+  if (document.activeElement !== t) t.checked = view.checked;
+  t.disabled = view.disabled;
+  const desc = $("swapnet-desc");
+  desc.textContent = view.desc;
+  desc.classList.toggle("needs-attention", view.attention);
+  const list = $("swapnet-card");
+  list.replaceChildren(
+    ...view.lines.map((line) => {
+      const li = document.createElement("li");
+      li.textContent = line;
+      return li;
+    }),
+  );
+  list.hidden = view.lines.length === 0;
+}
+
+$<HTMLInputElement>("swapnet-toggle").addEventListener("change", async (e) => {
+  const box = e.target as HTMLInputElement;
+  const on = box.checked;
+  const result = $("swapnet-result");
+  box.disabled = true;
+  try {
+    result.textContent = await invoke<string>("set_swapnet", { on });
+    result.classList.remove("is-error");
+  } catch (err) {
+    box.checked = !on;
+    result.classList.add("is-error");
+    result.textContent = String(err);
+  }
+  result.hidden = false;
+  swapnetResultState = null;
+  box.disabled = false;
+  void refreshSwapnet(true);
 });
 
 $<HTMLInputElement>("wallet-toggle").addEventListener("change", (e) => {

@@ -259,6 +259,19 @@ pub struct NodeAppSettings {
     /// unless its owner switches it on.
     #[serde(default)]
     pub swarm_enabled: bool,
+    /// SwapNet (`btx_core::swapnet`): BTX's swap network, run by btxd itself.
+    /// On means `-swapnet=1` bound to this app's wallet, in taker mode (or
+    /// recovery near an ML-DSA switch-off height), never a published URL or
+    /// endpoint. Nothing spends without the owner's mandate.
+    ///
+    /// OFF, for a new install and an existing one alike. NO MIGRATION MAY
+    /// TURN IT ON: the only assignment of `true` is the Settings switch
+    /// (`commands::set_swapnet`), refused on a node that signs, and
+    /// `no_migration_turns_swapnet_on` holds that it stays `false` over every
+    /// migration. A failed SwapNet start never flips it either: the app holds
+    /// SwapNet back (`btx_core::swapnet::hold_back`) and says why.
+    #[serde(default)]
+    pub swapnet_enabled: bool,
     /// Write a local `service-report.json` next to the datadir every few
     /// minutes: uptime, heights, peers, bytes served, archive-peer summary,
     /// stall verdict. LOCAL FILE ONLY — nothing phones home; this is the
@@ -425,6 +438,8 @@ impl Default for NodeAppSettings {
             stats_share_enabled: false,
             // Off, new installs included, and never migrated. See the field.
             swarm_enabled: false,
+            // Off, new installs included, and never migrated. See the field.
+            swapnet_enabled: false,
             service_report_enabled: true,
             node_profile: default_profile(),
             // No nickname. Anything else would publish an identifier the user
@@ -1402,6 +1417,42 @@ mod tests {
         // And nothing in this file sets it: the switch is in commands.rs.
         let src = include_str!("state.rs");
         let assignment = concat!("swarm_enabled", " = true");
+        assert!(!src.contains(assignment));
+    }
+
+    /// SwapNet is off for a new install, off for a file from before the
+    /// field, and still off after every migration, like the swarm.
+    #[test]
+    fn no_migration_turns_swapnet_on() {
+        assert!(!NodeAppSettings::default().swapnet_enabled);
+        for old in [
+            r#"{"setup_complete":true}"#,
+            r#"{"setup_complete":true,"welcome_shown":true,"contribution_migrated":true,
+               "signer_migrated":true,"wallet_enabled":true,"txindex_enabled":false,
+               "esplora_enabled":false,"snapshot_serve_enabled":false,"swarm_enabled":true}"#,
+            r#"{"setup_complete":true,"signer_enabled":true,"attestation_serve_enabled":true}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(SETTINGS_FILE_NAME), old).unwrap();
+            assert!(!NodeAppSettings::load(dir.path()).swapnet_enabled, "{old}");
+            NodeAppSettings::migrate_contributions(dir.path());
+            NodeAppSettings::migrate_signer(dir.path(), true);
+            NodeAppSettings::migrate_features_on(dir.path());
+            assert!(!NodeAppSettings::load(dir.path()).swapnet_enabled, "{old}");
+        }
+        // A choice survives them too.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE_NAME),
+            r#"{"setup_complete":true,"swapnet_enabled":true}"#,
+        )
+        .unwrap();
+        NodeAppSettings::migrate_contributions(dir.path());
+        NodeAppSettings::migrate_signer(dir.path(), true);
+        NodeAppSettings::migrate_features_on(dir.path());
+        assert!(NodeAppSettings::load(dir.path()).swapnet_enabled);
+        let src = include_str!("state.rs");
+        let assignment = concat!("swapnet_enabled", " = true");
         assert!(!src.contains(assignment));
     }
 

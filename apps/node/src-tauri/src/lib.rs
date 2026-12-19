@@ -85,6 +85,8 @@ pub fn run() {
             commands::set_stats_share,
             commands::set_swarm,
             commands::swarm_status,
+            commands::set_swapnet,
+            commands::swapnet_status,
             commands::set_node_nickname,
             commands::set_service_report,
             commands::mark_welcome_shown,
