@@ -457,6 +457,24 @@
             </label>
           </div>
 
+          <!-- SwapNet, BTX's swap network, run by the node itself
+               (btx_core::swapnet). Off unless switched on here; refused on a
+               node that signs; taker mode, bound to this app's wallet. Every
+               sentence is in swapnet-card.ts; the text below is replaced on
+               the first status. -->
+          <div class="setting-row">
+            <div class="setting-text">
+              <span class="setting-name">SwapNet (swaps)</span>
+              <span class="setting-desc" id="swapnet-desc">Nothing spends without your mandate. SwapNet locks wallet coins only when it funds a swap you approved. Off unless you switch it on.</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="swapnet-toggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <ul class="swarm-card" id="swapnet-card" hidden></ul>
+          <p class="setting-result" id="swapnet-result" hidden></p>
+
           <!-- Explorer mode (txindex), on by default where the whole chain is
                kept and greyed out with the reason where it is not
                (feature-rows.ts explorerRow). It used to be offered only from

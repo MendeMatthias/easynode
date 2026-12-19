@@ -723,6 +723,19 @@ pub mod copy {
 mod tests {
     use super::*;
 
+    /// The read-block ladder moves the signature archive and then the chain
+    /// data; SwapNet's journal and vault keys are in neither list.
+    #[test]
+    fn swapnet_state_is_in_neither_list_the_ladder_moves() {
+        for d in crate::swapnet::STATE_DIRS {
+            assert!(!SIGNATURE_FILES.contains(d), "{d}");
+            assert!(!CHAIN_DATA.contains(d), "{d}");
+        }
+        for f in crate::swapnet::STATE_FILES {
+            assert!(!SIGNATURE_FILES.iter().any(|s| f.starts_with(s)), "{f}");
+        }
+    }
+
     const CHAIN_DIRS: [&str; 5] = [
         "blocks",
         "chainstate",

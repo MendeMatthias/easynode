@@ -1088,18 +1088,23 @@ pub fn build_node_command(
     // flag changes nothing there. It is here for the engine after it: 0.34.17
     // flips the default to 1 (swapnet/node.cpp:179, :190 at v0.34.17), and a
     // `swapnet=1` in a conf or in the datadir's btx_rw.conf would turn it on
-    // under this app on any engine, where the command line outranks both. This
-    // app is a monetary node; it has no SwapNet policy, wallet binding or
-    // screen, so the runtime stays stopped until a release decides otherwise.
+    // under this app on any engine, where the command line outranks both. So
+    // the owner's switch in Settings is the only thing that turns it on under
+    // this app, through the folder's launch marker (`crate::swapnet`): on means
+    // `-swapnet=1` and the app's wallet, with SwapNet's own mode choice (only
+    // recovery is ever named, near an ML-DSA switch-off height), never a
+    // published URL or endpoint.
     //
     // Gated on the version in the install path, like -autoupdate above and
     // through the same parse: v0.34.15 and older do not register the option and
     // refuse an unknown argument at init, and the app launches the previous
     // engine when provisioning a new one fails.
     //
-    if node_has_swapnet(btxd) {
-        args.push("-swapnet=0".to_string());
-    }
+    args.extend(crate::swapnet::launch_args(
+        node_has_swapnet(btxd),
+        node_has_swapnet_mode(btxd),
+        datadir,
+    ));
     // The model network ("the swarm"), which has no version to gate on: an
     // engine built with -DWITH_MODELNET=OFF leaves `-modelnet` unregistered
     // (init.cpp:652, inside `#ifdef ENABLE_MODELNET`) and refuses it as an
@@ -1887,13 +1892,30 @@ fn node_has_reorg_policy(btxd: &Path) -> bool {
     (major, minor, patch) >= (0, 34, 12)
 }
 
+/// Whether the btxd at `path` has `-swapnetmode`, i.e. is v0.34.17 or newer
+/// (swapnet/node.cpp at d442b682; 0.34.16 registers only `-swapnet`,
+/// `-swapnetwallet` and `-swapnetowner`). Fails safe to `false` like
+/// [`node_has_swapnet`]: an engine without it refuses the unknown argument.
+pub fn node_has_swapnet_mode(btxd: &Path) -> bool {
+    let Some(tag) = release_tag_from_btxd_path(btxd) else {
+        return false;
+    };
+    let Some(v) = parse_tag_version(&tag) else {
+        return false;
+    };
+    let major = v.first().copied().unwrap_or(0);
+    let minor = v.get(1).copied().unwrap_or(0);
+    let patch = v.get(2).copied().unwrap_or(0);
+    (major, minor, patch) >= (0, 34, 17)
+}
+
 /// Whether the btxd at `path` has `-swapnet`, i.e. is v0.34.16 or newer.
 /// v0.34.16 added it (swapnet/node.cpp:96, registered from init.cpp:620 on
 /// every build) with a default of 0; 0.34.17 defaults it to 1. Older engines
 /// reject the unknown argument FATALLY, so this fails safe to `false` for any
 /// older, unknown or tag-less path, like the gates above, and reads the
 /// version through the same `parse_tag_version` they do.
-fn node_has_swapnet(btxd: &Path) -> bool {
+pub fn node_has_swapnet(btxd: &Path) -> bool {
     let Some(tag) = release_tag_from_btxd_path(btxd) else {
         return false;
     };
