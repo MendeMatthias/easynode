@@ -527,7 +527,10 @@ mod tests {
         assert_eq!(args, vec!["-swapnet=1", "-swapnetwallet=btxnode"]);
         // No mode: SwapNet's own default (taker when unset, a saved owner
         // choice kept) decides.
-        assert!(!args.iter().any(|a| a.starts_with("-swapnetmode")), "{args:?}");
+        assert!(
+            !args.iter().any(|a| a.starts_with("-swapnetmode")),
+            "{args:?}"
+        );
         for a in &args {
             assert!(!a.starts_with("-swapneturl"), "{a}");
             assert!(!a.starts_with("-swapnetendpoint"), "{a}");
