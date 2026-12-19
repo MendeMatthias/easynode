@@ -224,7 +224,7 @@ for h in access-control-allow-origin access-control-allow-methods access-control
 done
 ex="$(hdr "$F/blocks/tip/height" | grep -i '^access-control-expose-headers:')"
 case "$ex" in
-  *X-Btx-Freshness*X-Btx-Blocks-Behind*) ok "the freshness and lag headers are exposed to browsers" ;;
+  *X-Btx-Freshness*X-Btx-Blocks-Behind*X-Btx-Tip-Height*X-Btx-Tip-Hash*) ok "the freshness, lag and tip headers are exposed to browsers" ;;
   *) bad "Access-Control-Expose-Headers is '$ex'; a browser wallet cannot read X-Btx-*" ;;
 esac
 pre="$(curl -sS -m 5 -o /dev/null -w '%{http_code}' -X OPTIONS \

@@ -927,6 +927,32 @@ mod tests {
         assert!(!young.exists(), "Remove node data takes every one");
     }
 
+    /// SwapNet's journal, vault keys and shared control plane are not chain
+    /// data: "Remove node data" leaves them where they are, the vault key on
+    /// Windows (`vault.key.dpapi`) included.
+    #[test]
+    fn remove_node_data_keeps_swapnet_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dd = tmp.path();
+        std::fs::create_dir_all(dd.join("blocks")).unwrap();
+        for d in crate::swapnet::STATE_DIRS {
+            std::fs::create_dir_all(dd.join(d)).unwrap();
+        }
+        for f in crate::swapnet::STATE_FILES {
+            std::fs::write(dd.join(f), b"keep").unwrap();
+        }
+        std::fs::write(dd.join("shared-p2p").join("broker.token"), b"keep").unwrap();
+        for d in crate::swapnet::STATE_DIRS {
+            assert!(!NODE_DATA_DIRS.contains(d), "{d}");
+        }
+        remove_node_data(dd);
+        assert!(!dd.join("blocks").exists());
+        for f in crate::swapnet::STATE_FILES {
+            assert!(dd.join(f).exists(), "{f} must survive");
+        }
+        assert!(dd.join("shared-p2p").join("broker.token").exists());
+    }
+
     #[test]
     fn remove_node_data_deletes_chain_but_keeps_wallets_and_state() {
         let tmp = std::env::temp_dir().join(format!("ebtx-remove-{}", std::process::id()));
