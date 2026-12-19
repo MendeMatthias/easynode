@@ -245,12 +245,12 @@ jobs:
           # pycparser are what it imports. Hashes are PyPI's for the win_amd64
           # (cffi: cp314) files; --require-hashes refuses anything else.
           want=$(sed -n 's/^cryptography==//p' "$GITHUB_WORKSPACE/btx/contrib/swapnet/requirements-tested-runtime.txt")
-          if [ "$want" != "46.0.4" ]; then
-            echo "::error::upstream now tests cryptography==$want, this workflow pins 46.0.4. Move the pin and its hash."
+          if [ "$want" != "51.0.1" ]; then
+            echo "::error::upstream now tests cryptography==$want, this workflow pins 51.0.1. Move the pin and its hash."
             exit 1
           fi
           {
-            echo "cryptography==46.0.4 --hash=sha256:6225d3ebe26a55dbc8ead5ad1265c0403552a63336499564675b29eb3184c09b"
+            echo "cryptography==51.0.1 --hash=sha256:4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854"
             echo "cffi==2.1.1 --hash=sha256:3222ba5d678f80a030e6afbcc33dc1ae5cb45facabb61cee2c7016b8432fde48"
             echo "pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"
           } > requirements-win.txt
