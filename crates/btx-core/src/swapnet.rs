@@ -1,6 +1,6 @@
 //! SwapNet (BTX's cross-chain swap network), as this app runs it: off unless
-//! the owner switches it on, taker mode when on, and never anything that
-//! spends without the owner's mandate.
+//! the owner switches it on, SwapNet's own mode choice when on, and never
+//! anything that spends without the owner's mandate.
 //!
 //! WHAT SWAPNET IS, read from upstream at 6a971bc6 (v0.34.18):
 //!
@@ -30,9 +30,12 @@
 //! under this app:
 //!
 //! * off: `-swapnet=0`, exactly as every launch since 0.34.16.
-//! * on: `-swapnet=1`, `-swapnetwallet=<the app's wallet>` when the app has one,
-//!   and `-swapnetmode=taker` (or `recovery`, see [`mode_for`]) on an engine
-//!   that knows the option. Nothing for `-swapneturl` / `-swapnetendpoint`, so
+//! * on: `-swapnet=1` and `-swapnetwallet=<the app's wallet>` when the app has
+//!   one. No `-swapnetmode` in the ordinary case: upstream's default is "taker
+//!   when unset, and a saved owner choice is kept" (node.cpp:242), so a new
+//!   journal runs as taker and an owner's saved choice stands. Only the ML-DSA
+//!   window (see [`mode_for`]) adds `-swapnetmode=recovery`, on an engine that
+//!   knows the option (0.34.17+). Nothing for `-swapneturl` / `-swapnetendpoint`, so
 //!   this node publishes no contact in the signed directory; nothing for
 //!   `-swapnetdirectory`, whose default (1) is what the network expects.
 //!
@@ -102,9 +105,10 @@ pub const MAX_BTX_LOCK_BLOCKS: u64 = 2_094;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Can request quotes. Upstream's default. Nothing spends without a
-    /// mandate.
-    Taker,
+    /// No `-swapnetmode` on the command line: SwapNet's own choice, which is
+    /// taker on a new journal and the owner's saved choice otherwise. Nothing
+    /// spends without a mandate either way.
+    Default,
     /// Keeps existing obligations, starts no new trades.
     Recovery,
 }
@@ -112,7 +116,7 @@ pub enum Mode {
 impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Mode::Taker => "taker",
+            Mode::Default => "default",
             Mode::Recovery => "recovery",
         }
     }
@@ -167,7 +171,7 @@ fn parse_marker(text: &str) -> Option<Wanted> {
         }
         let (k, v) = line.split_once('=')?;
         match (k.trim(), v.trim()) {
-            ("mode", "taker") => mode = Some(Mode::Taker),
+            ("mode", "default") => mode = Some(Mode::Default),
             ("mode", "recovery") => mode = Some(Mode::Recovery),
             ("wallet", name) if valid_wallet_name(name) => wallet = Some(name.to_string()),
             // A line this app does not write: the file is not ours as written,
@@ -226,7 +230,8 @@ pub fn args_for(has_swapnet: bool, has_mode: bool, wanted: Option<&Wanted>) -> V
     if let Some(name) = w.wallet.as_deref().filter(|n| valid_wallet_name(n)) {
         args.push(format!("-swapnetwallet={name}"));
     }
-    if has_mode {
+    // Only recovery is ever named: otherwise SwapNet keeps its own choice.
+    if has_mode && w.mode == Mode::Recovery {
         args.push(format!("-swapnetmode={}", w.mode.as_str()));
     }
     args
@@ -269,8 +274,8 @@ impl PqSigning {
 /// The mode a new launch asks for. Recovery when a lock opened now could still
 /// be open inside the window before a set ML-DSA disable height: its claim or
 /// refund would then be refused by the mempool and, past the height, by
-/// consensus (upstream btxchain/btx#1042: the lock stays ML-DSA-44). Taker
-/// otherwise, including when no height is set and when nothing is known yet.
+/// consensus (upstream btxchain/btx#1042: the lock stays ML-DSA-44).
+/// [`Mode::Default`] (no `-swapnetmode`) otherwise, including when no height is set and when nothing is known yet.
 ///
 /// Evaluated at each launch from the last `pq_signing` this app read
 /// ([`note_pq_signing`]); a window that opens while the node runs takes effect
@@ -289,7 +294,7 @@ pub fn mode_for(pq: Option<&PqSigning>) -> Mode {
         {
             Mode::Recovery
         }
-        _ => Mode::Taker,
+        _ => Mode::Default,
     }
 }
 
@@ -501,9 +506,9 @@ pub async fn read_running(rpc: &dyn Rpc) -> Seen {
 mod tests {
     use super::*;
 
-    fn taker(wallet: Option<&str>) -> Wanted {
+    fn default_mode(wallet: Option<&str>) -> Wanted {
         Wanted {
-            mode: Mode::Taker,
+            mode: Mode::Default,
             wallet: wallet.map(str::to_string),
         }
     }
@@ -513,16 +518,16 @@ mod tests {
         assert_eq!(args_for(true, true, None), vec!["-swapnet=0"]);
         assert_eq!(args_for(true, false, None), vec!["-swapnet=0"]);
         assert!(args_for(false, false, None).is_empty());
-        assert!(args_for(false, false, Some(&taker(Some("btxnode")))).is_empty());
+        assert!(args_for(false, false, Some(&default_mode(Some("btxnode")))).is_empty());
     }
 
     #[test]
-    fn on_is_taker_bound_to_the_apps_wallet_and_publishes_nothing() {
-        let args = args_for(true, true, Some(&taker(Some("btxnode"))));
-        assert_eq!(
-            args,
-            vec!["-swapnet=1", "-swapnetwallet=btxnode", "-swapnetmode=taker"]
-        );
+    fn on_is_bound_to_the_apps_wallet_names_no_mode_and_publishes_nothing() {
+        let args = args_for(true, true, Some(&default_mode(Some("btxnode"))));
+        assert_eq!(args, vec!["-swapnet=1", "-swapnetwallet=btxnode"]);
+        // No mode: SwapNet's own default (taker when unset, a saved owner
+        // choice kept) decides.
+        assert!(!args.iter().any(|a| a.starts_with("-swapnetmode")), "{args:?}");
         for a in &args {
             assert!(!a.starts_with("-swapneturl"), "{a}");
             assert!(!a.starts_with("-swapnetendpoint"), "{a}");
@@ -532,12 +537,12 @@ mod tests {
         }
         // No app wallet: SwapNet follows its own rule.
         assert_eq!(
-            args_for(true, true, Some(&taker(None))),
-            vec!["-swapnet=1", "-swapnetmode=taker"]
+            args_for(true, true, Some(&default_mode(None))),
+            vec!["-swapnet=1"]
         );
-        // 0.34.16 has no modes; taker is all it does.
+        // 0.34.16 has no modes: the same.
         assert_eq!(
-            args_for(true, false, Some(&taker(Some("btxnode-2")))),
+            args_for(true, false, Some(&default_mode(Some("btxnode-2")))),
             vec!["-swapnet=1", "-swapnetwallet=btxnode-2"]
         );
     }
@@ -579,8 +584,8 @@ mod tests {
             assert!(!valid_wallet_name(bad), "{bad:?}");
         }
         assert_eq!(
-            args_for(true, true, Some(&taker(Some("a b -swapnet=0")))),
-            vec!["-swapnet=1", "-swapnetmode=taker"]
+            args_for(true, true, Some(&default_mode(Some("a b -swapnet=0")))),
+            vec!["-swapnet=1"]
         );
     }
 
@@ -589,7 +594,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         assert_eq!(wanted(d), None);
-        let w = taker(Some("btxnode"));
+        let w = default_mode(Some("btxnode"));
         set_wanted(d, Some(&w)).unwrap();
         assert_eq!(wanted(d), Some(w));
         let rec = Wanted {
@@ -606,7 +611,8 @@ mod tests {
             "",
             "on\n",
             "mode=maker\n",
-            "mode=taker\nurl=x\n",
+            "mode=default\nurl=x\n",
+            "mode=taker\n",
             "wallet=btxnode\n",
         ] {
             std::fs::write(d.join(WANTED_MARKER), foreign).unwrap();
@@ -628,13 +634,13 @@ mod tests {
     }
 
     #[test]
-    fn no_disable_height_is_taker_and_a_near_one_is_recovery() {
+    fn no_disable_height_is_the_default_and_a_near_one_is_recovery() {
         // Today, on every network: the field is left out.
         let today = PqSigning::from_blockchaininfo(&info(312_000, None)).unwrap();
         assert_eq!(today.mldsa_disable_height, None);
-        assert_eq!(mode_for(Some(&today)), Mode::Taker);
-        // Nothing known yet: taker.
-        assert_eq!(mode_for(None), Mode::Taker);
+        assert_eq!(mode_for(Some(&today)), Mode::Default);
+        // Nothing known yet: the default.
+        assert_eq!(mode_for(None), Mode::Default);
         // A null is the same as missing.
         let null = json!({"blocks": 5, "pq_signing": {"mldsa_disable_height": null, "mldsa_relay_window_blocks": 960}});
         assert_eq!(
@@ -643,10 +649,10 @@ mod tests {
                 .mldsa_disable_height,
             None
         );
-        // A height far ahead: taker. The boundary is tip + span + window.
+        // A height far ahead: the default. The boundary is tip + span + window.
         let far = 312_000 + MAX_BTX_LOCK_BLOCKS + 960 + 1;
         let pq = PqSigning::from_blockchaininfo(&info(312_000, Some(far))).unwrap();
-        assert_eq!(mode_for(Some(&pq)), Mode::Taker);
+        assert_eq!(mode_for(Some(&pq)), Mode::Default);
         let edge = 312_000 + MAX_BTX_LOCK_BLOCKS + 960;
         let pq = PqSigning::from_blockchaininfo(&info(312_000, Some(edge))).unwrap();
         assert_eq!(mode_for(Some(&pq)), Mode::Recovery);

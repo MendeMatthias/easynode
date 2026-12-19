@@ -6,7 +6,7 @@ const card = (over: Partial<SwapnetCard>): SwapnetCard => ({
   wanted: false,
   state: "off",
   why: "",
-  next_mode: "taker",
+  next_mode: "default",
   recovery_reason: "",
   report: null,
   pairs: ["BTX/BTC", "BTX/LTC"],

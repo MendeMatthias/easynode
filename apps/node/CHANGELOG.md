@@ -22,17 +22,19 @@ root).
 - **SwapNet switch in Settings (off unless you switch it on).** "Nothing
   spends without your mandate. SwapNet locks wallet coins only when it funds
   a swap you approved." Off, every launch still passes `-swapnet=0`. On, the
-  node starts with `-swapnet=1`, `-swapnetwallet=<this app's wallet>` and
-  `-swapnetmode=taker` (0.34.17+ engines; 0.34.16 has no modes), and never
-  with `-swapneturl`, `-swapnetendpoint` or `-swapnetdirectory`, so this node
+  node starts with `-swapnet=1` and `-swapnetwallet=<this app's wallet>`,
+  naming no mode, so SwapNet's own default applies (taker when unset, and a
+  mode the owner saved in SwapNet is kept), and never with `-swapneturl`,
+  `-swapnetendpoint` or `-swapnetdirectory`, so this node
   publishes no contact. No migration turns it on, and it is refused on a node
   that signs blocks for mirrors (the swarm's gate).
   - **Recovery near an ML-DSA switch-off height.** When
     `getblockchaininfo.pq_signing.mldsa_disable_height` is set and the tip
     plus the longest SwapNet BTX lock (2,094 blocks with upstream's default
     policy) plus `mldsa_relay_window_blocks` reaches it, the node starts in
-    `-swapnetmode=recovery` and the card says why. The field is absent on
-    every network today, which means taker. Decided at each start from the
+    `-swapnetmode=recovery` (0.34.17+; on 0.34.16, which has no modes,
+    SwapNet stays off instead) and the card says why. The field is absent on
+    every network today, which means no mode is passed. Decided at each start from the
     last `pq_signing` the app read (every five minutes while the node runs),
     so a height that comes into reach while the node runs takes effect at its
     next start.

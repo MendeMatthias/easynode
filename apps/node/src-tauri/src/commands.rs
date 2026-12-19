@@ -10558,9 +10558,10 @@ pub struct SwapnetCard {
     /// unreachable
     pub state: &'static str,
     pub why: String,
-    /// The mode the next start asks for: taker or recovery.
+    /// The mode the next start asks for: default (SwapNet's own choice) or
+    /// recovery.
     pub next_mode: &'static str,
-    /// Why the next start asks for recovery; empty for taker.
+    /// Why the next start asks for recovery; empty otherwise.
     pub recovery_reason: String,
     /// What the running node says, while SwapNet runs.
     pub report: Option<btx_core::swapnet::Report>,
@@ -18598,8 +18599,9 @@ mod swapnet_tests {
     use std::path::Path;
 
     /// Switched on in Settings, the pinned engine launches with SwapNet on,
-    /// bound to the app's wallet, in taker mode where the engine knows modes
-    /// (0.34.17+), and with no published URL, endpoint or directory option.
+    /// bound to the app's wallet, naming no mode (SwapNet's default: taker
+    /// when unset, a saved owner choice kept), and with no published URL,
+    /// endpoint or directory option.
     /// Recovery near an ML-DSA switch-off height asks for recovery, or keeps
     /// SwapNet off on an engine that has no modes. `-autoupdate=0` stays.
     #[test]
@@ -18630,13 +18632,10 @@ mod swapnet_tests {
         let choice = swapnet_launch_choice(dd.path(), true, true, false, Some("btxnode"));
         btx_core::swapnet::set_wanted(dd.path(), choice.wanted.as_ref()).unwrap();
         let args = launch(dd.path());
-        let mut on = vec![
+        let on = vec![
             "-swapnet=1".to_string(),
             "-swapnetwallet=btxnode".to_string(),
         ];
-        if has_mode {
-            on.push("-swapnetmode=taker".to_string());
-        }
         assert_eq!(swapnet(&args), on, "{NODE_RELEASE_TAG}: {args:?}");
         assert!(args.iter().any(|a| a == "-autoupdate=0"), "{args:?}");
         for never in ["-swapneturl", "-swapnetendpoint", "-swapnetdirectory"] {
@@ -18701,7 +18700,7 @@ mod swapnet_tests {
         assert_eq!(
             c.wanted,
             Some(btx_core::swapnet::Wanted {
-                mode: btx_core::swapnet::Mode::Taker,
+                mode: btx_core::swapnet::Mode::Default,
                 wallet: Some("btxnode-2".into())
             })
         );
@@ -18729,7 +18728,7 @@ mod swapnet_tests {
             restarting: false,
             node_running: true,
             running_with_swapnet: true,
-            next_mode: btx_core::swapnet::Mode::Taker,
+            next_mode: btx_core::swapnet::Mode::Default,
             recovery_reason: String::new(),
             folder: "/dd/swapnet".into(),
             files: vec![],
@@ -18752,7 +18751,7 @@ mod swapnet_tests {
         let c = swapnet_card(&f, Some(Seen::Running(report.clone())));
         assert_eq!((c.state, c.report), ("running", Some(report)));
         assert_eq!(c.pairs, vec!["BTX/BTC", "BTX/LTC"]);
-        assert_eq!(c.next_mode, "taker");
+        assert_eq!(c.next_mode, "default");
         assert_eq!(swapnet_card(&f, Some(Seen::Off)).state, "not_running");
         let c = swapnet_card(
             &f,

@@ -34,7 +34,8 @@ export type SwapnetCard = {
     | "not_running"
     | "unreachable";
   why: string;
-  next_mode: "taker" | "recovery";
+  /** "default": no -swapnetmode, SwapNet's own choice; "recovery" near an ML-DSA switch-off height. */
+  next_mode: "default" | "recovery";
   recovery_reason: string;
   report: SwapnetReport | null;
   pairs: string[];

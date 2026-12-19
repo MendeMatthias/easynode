@@ -260,9 +260,9 @@ pub struct NodeAppSettings {
     #[serde(default)]
     pub swarm_enabled: bool,
     /// SwapNet (`btx_core::swapnet`): BTX's swap network, run by btxd itself.
-    /// On means `-swapnet=1` bound to this app's wallet, in taker mode (or
-    /// recovery near an ML-DSA switch-off height), never a published URL or
-    /// endpoint. Nothing spends without the owner's mandate.
+    /// On means `-swapnet=1` bound to this app's wallet, with SwapNet's own
+    /// mode choice (taker on a new journal; only recovery is ever passed, near
+    /// an ML-DSA switch-off height), never a published URL or endpoint. Nothing spends without the owner's mandate.
     ///
     /// OFF, for a new install and an existing one alike. NO MIGRATION MAY
     /// TURN IT ON: the only assignment of `true` is the Settings switch

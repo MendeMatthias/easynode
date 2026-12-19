@@ -1091,8 +1091,9 @@ pub fn build_node_command(
     // under this app on any engine, where the command line outranks both. So
     // the owner's switch in Settings is the only thing that turns it on under
     // this app, through the folder's launch marker (`crate::swapnet`): on means
-    // `-swapnet=1`, the app's wallet and taker mode (or recovery near an ML-DSA
-    // switch-off height), never a published URL or endpoint.
+    // `-swapnet=1` and the app's wallet, with SwapNet's own mode choice (only
+    // recovery is ever named, near an ML-DSA switch-off height), never a
+    // published URL or endpoint.
     //
     // Gated on the version in the install path, like -autoupdate above and
     // through the same parse: v0.34.15 and older do not register the option and
