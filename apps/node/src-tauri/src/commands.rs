@@ -10705,7 +10705,15 @@ fn swapnet_card(f: &SwapnetFacts, seen: Option<btx_core::swapnet::Seen>) -> Swap
         } else if let Some(why) = &f.held_back {
             ("start_failed", why.clone(), None)
         } else if let Some(why) = &f.kept_off {
-            ("kept_off", why.clone(), None)
+            // The Wallet switched off, or a conf line added, while the node
+            // runs: the node was launched with SwapNet and still runs it
+            // until its next start. Say that, with the reason, rather than
+            // "stays off" over a SwapNet that is running.
+            if f.node_running && f.running_with_swapnet {
+                ("stops_next_start", why.clone(), None)
+            } else {
+                ("kept_off", why.clone(), None)
+            }
         } else if !f.node_running {
             ("node_stopped", String::new(), None)
         } else if !f.running_with_swapnet {
@@ -18897,11 +18905,23 @@ mod swapnet_tests {
         let card = swapnet_card(
             &SwapnetFacts {
                 kept_off: Some(SWAPNET_WALLET_OFF.into()),
+                running_with_swapnet: false,
                 ..swapnet_facts()
             },
             None,
         );
         assert_eq!(card.state, "kept_off");
+        assert_eq!(card.why, SWAPNET_WALLET_OFF);
+        // Kept off while the running node was launched with SwapNet: it still
+        // runs until the next start, and the card says so, with the reason.
+        let card = swapnet_card(
+            &SwapnetFacts {
+                kept_off: Some(SWAPNET_WALLET_OFF.into()),
+                ..swapnet_facts()
+            },
+            None,
+        );
+        assert_eq!(card.state, "stops_next_start");
         assert_eq!(card.why, SWAPNET_WALLET_OFF);
     }
 

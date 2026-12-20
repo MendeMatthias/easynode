@@ -449,9 +449,9 @@ pub fn note_pq_signing(datadir: &Path, pq: &PqSigning) -> std::io::Result<()> {
         return Ok(());
     }
     let text = serde_json::to_string(pq).map_err(std::io::Error::other)?;
-    let tmp = datadir.join(format!("{PQ_SIGNING_FILE}.tmp"));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, &path)
+    // Like the marker and the hold: a symlink at the temporary name or at the
+    // record itself is replaced, never written through.
+    write_replacing(&path, &text)
 }
 
 /// Ask the running node for `getblockchaininfo` and keep its `pq_signing`
