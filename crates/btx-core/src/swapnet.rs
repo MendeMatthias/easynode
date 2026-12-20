@@ -208,6 +208,29 @@ pub fn set_wanted(datadir: &Path, w: Option<&Wanted>) -> std::io::Result<()> {
     }
 }
 
+/// After [`set_wanted`]: whether the marker on disk would start a SwapNet this
+/// launch did not ask for. The spawn reads the file ([`launch_args`]), not the
+/// app's choice, so a marker that could not be removed or rewritten (a handle
+/// another program holds open on Windows, a read-only file) would otherwise
+/// launch SwapNet past the switch, the signer gate and a hold. A marker that
+/// is missing where one was wanted only leaves SwapNet off, which is safe.
+pub fn marker_overreaches(datadir: &Path, w: Option<&Wanted>) -> bool {
+    match wanted(datadir) {
+        Some(on_disk) => w != Some(&on_disk),
+        None => false,
+    }
+}
+
+/// What the owner reads when [`marker_overreaches`] stops a start.
+pub fn stuck_marker_sentence(datadir: &Path) -> String {
+    format!(
+        "The node was not started: SwapNet's launch file {} could not be changed, and it \
+         would have started SwapNet when your settings say otherwise. Delete that file, \
+         then start the node again.",
+        marker_path(datadir).display()
+    )
+}
+
 /// The SwapNet part of a launch.
 ///
 /// * `has_swapnet`: the engine registers `-swapnet` (0.34.16+). Without it,
@@ -257,7 +280,8 @@ pub struct PqSigning {
 
 impl PqSigning {
     /// From a `getblockchaininfo` answer. `None` from an engine without
-    /// `pq_signing` (older than 0.34.16's PQ fields) or a malformed answer.
+    /// `pq_signing` (0.34.18 is the first engine with it; 0.34.16 and 0.34.17
+    /// have none) or a malformed answer.
     pub fn from_blockchaininfo(v: &Value) -> Option<PqSigning> {
         let pq = v.get("pq_signing")?;
         let tip = v.get("blocks")?.as_u64()?;
@@ -564,6 +588,31 @@ mod tests {
             loaded: loaded.to_vec(),
             calls: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_marker_that_asks_for_more_than_the_launch_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |wallet: &str| Wanted {
+            mode: Mode::Default,
+            wallet: Some(wallet.to_string()),
+        };
+        // No marker: never more than the launch asked for.
+        assert!(!marker_overreaches(dir.path(), None));
+        assert!(!marker_overreaches(dir.path(), Some(&on("btxnode"))));
+        // A marker left on while the launch wants SwapNet off (the switch, the
+        // signer gate or a hold said no, and the file would not go).
+        set_wanted(dir.path(), Some(&on("btxnode"))).unwrap();
+        assert!(marker_overreaches(dir.path(), None));
+        // The same wish: fine. Another wallet or mode: not what was asked.
+        assert!(!marker_overreaches(dir.path(), Some(&on("btxnode"))));
+        assert!(marker_overreaches(dir.path(), Some(&on("other"))));
+        let recovery = Wanted {
+            mode: Mode::Recovery,
+            wallet: Some("btxnode".to_string()),
+        };
+        assert!(marker_overreaches(dir.path(), Some(&recovery)));
+        assert!(stuck_marker_sentence(dir.path()).contains(WANTED_MARKER));
     }
 
     #[tokio::test]

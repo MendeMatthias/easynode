@@ -8,6 +8,11 @@ root).
 
 ## [Unreleased]
 
+- **A SwapNet launch file that cannot be changed stops the start.** The node
+  is started from a small file that says whether SwapNet runs. If the app
+  could not remove or rewrite it (a file another program holds open), the
+  node would have started SwapNet although the switch, the signer rule or a
+  hold said no. The start now stops with a sentence naming the file to delete.
 - **Engine BTX v0.34.18** (`6a971bc6`, upstream's final, GitHub "Latest"),
   on Linux, Windows and the Mac source build, and the ModelNet engine for the
   swarm switch. No consensus change for a node at the tip; the trusted mirror
