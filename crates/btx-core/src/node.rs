@@ -1431,7 +1431,7 @@ pub fn build_node_command(
             // (mirror_load_pending above), which pushes every key. Pushing a
             // key already pinned gets the engine's "Duplicate
             // -matmultrustedpubkey" refusal at init (init.cpp ~1591-1597).
-            let mut already_pinned = conf_pins(conf);
+            let mut already_pinned = conf_pins_with_includes(conf, datadir);
             already_pinned.extend(rw_conf_pins(&datadir.join("btx_rw.conf")));
             for pubkey in BTX_TRUSTED_ATTESTATION_PUBKEYS {
                 if !already_pinned
@@ -1493,7 +1493,7 @@ pub fn build_node_command(
         // the fleet, and pushing that same key again gets the engine's
         // "Duplicate -matmultrustedpubkey" refusal at init.
         if !mirror_here {
-            let mut already = conf_pins(conf);
+            let mut already = conf_pins_with_includes(conf, datadir);
             already.extend(rw_conf_pins(&datadir.join("btx_rw.conf")));
             already.extend(signing_key_self_pin(conf, datadir));
             args.extend(validating_snapshot_pin_args(
@@ -3027,7 +3027,7 @@ pub fn signing_key_self_pin(conf: &Path, datadir: &Path) -> Option<String> {
     };
     let wif = std::fs::read_to_string(key_path).ok()?;
     let pubkey = crate::signer::wif_to_pubkey_hex(&wif).ok()?;
-    let mut already_pinned = conf_pins(conf);
+    let mut already_pinned = conf_pins_with_includes(conf, datadir);
     already_pinned.extend(rw_conf_pins(&datadir.join("btx_rw.conf")));
     let already_pinned = already_pinned
         .iter()
@@ -3047,8 +3047,9 @@ pub fn signing_key_self_pin(conf: &Path, datadir: &Path) -> Option<String> {
 /// comes before the first `.`. Mainnet reads the default section and
 /// `main`, so a pin under `[main]` or with the `main.` prefix counts, and
 /// one under `[test]`, `[regtest]` or with their prefix does not.
-/// `includeconf` is not followed: a pin listed only through an included file
-/// is not seen here. For `btx_rw.conf` ask [`rw_conf_pins`].
+/// `includeconf` is not followed here: the launch asks
+/// [`conf_pins_with_includes`], which adds the included files' pins. For
+/// `btx_rw.conf` ask [`rw_conf_pins`].
 pub fn conf_pins(conf: &Path) -> Vec<String> {
     pins_read(conf, false)
 }
@@ -3059,6 +3060,31 @@ pub fn conf_pins(conf: &Path) -> Vec<String> {
 /// section, or with any section prefix, applies on mainnet there.
 pub fn rw_conf_pins(rw_conf: &Path) -> Vec<String> {
     pins_read(rw_conf, true)
+}
+
+/// [`conf_pins`] plus the pins of every file `conf` includes
+/// ([`included_confs`]), each once. The engine reads an included file as
+/// part of the conf, sections and all, and merges its list settings into
+/// the same list as the conf's and the command line's
+/// (`common/config.cpp` `ReadConfigFiles` at `6a971bc6`), so a key an
+/// included file pins is already pinned: pushing it again on the command
+/// line gets the "Duplicate -matmultrustedpubkey" refusal at init.
+///
+/// Each file is read on its own, the same as `pins_read` documents for
+/// the conf and `btx_rw.conf`: a negation in an included file is not
+/// applied to the pins the conf listed before it. That can only count a
+/// key as pinned that the engine dropped (a missing pin), never push one
+/// twice.
+pub fn conf_pins_with_includes(conf: &Path, datadir: &Path) -> Vec<String> {
+    let mut pins = conf_pins(conf);
+    for included in included_confs(conf, datadir) {
+        for pin in pins_read(&included, false) {
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+        }
+    }
+    pins
 }
 
 /// The files `conf` names with `includeconf=`, which the engine reads as
@@ -9991,6 +10017,130 @@ matmul: metal runtime_probe_ok, selecting metal\n\
                 .iter()
                 .any(|a| a == &format!("-matmultrustedpubkey={leftover}")),
             "leftover already pinned by btx_rw.conf, pushed again: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the conf names with `includeconf=` is read by the engine as
+    /// part of the conf, so its pins count as already pinned: one level
+    /// only, sections as in the conf, a missing file names nothing, and a key
+    /// both files pin comes back once.
+    #[test]
+    fn conf_pins_with_includes_reads_the_files_the_conf_includes() {
+        let dir = signed_snapshot_datadir("conf-pins-includes");
+        let k = |n: u8| format!("02{}", format!("{n:02x}").repeat(32));
+        let more = dir.join("elsewhere").join("more.conf");
+        std::fs::create_dir_all(more.parent().unwrap()).unwrap();
+        let conf = dir.join("faststart.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "matmultrustedpubkey={}\nincludeconf=pins.conf\nincludeconf=gone.conf\n[main]\nincludeconf = {} # note\n",
+                k(10),
+                more.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pins.conf"),
+            format!(
+                "matmultrustedpubkey={}\nmatmultrustedpubkey={}\n[test]\nmatmultrustedpubkey={}\n",
+                k(10).to_ascii_uppercase(),
+                k(2),
+                k(9)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &more,
+            format!(
+                "main.matmultrustedpubkey={}\nincludeconf=deeper.conf\n",
+                k(3)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("deeper.conf"),
+            format!("matmultrustedpubkey={}\n", k(4)),
+        )
+        .unwrap();
+
+        assert_eq!(conf_pins(&conf), vec![k(10)], "the conf alone");
+        assert_eq!(
+            conf_pins_with_includes(&conf, &dir),
+            vec![k(10), k(2), k(3)],
+            "[test] is not mainnet's, deeper.conf is a nested include"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launch counts an included file's pin as already pinned, on the
+    /// validating arm (a signed snapshot) and on the mirror arm alike, or
+    /// the engine refuses at init on "Duplicate -matmultrustedpubkey".
+    #[test]
+    fn a_key_an_included_conf_pins_is_not_repeated() {
+        let leftover = BTX_TRUSTED_ATTESTATION_PUBKEYS[0];
+        let btxd = Path::new("/x/btx/v0.34.9/lin/btxd");
+        for (tag, backend, mode) in [
+            ("include-pin-validating", Backend::Cuda, "consensus"),
+            ("include-pin-mirror", Backend::Cpu, "trusted"),
+        ] {
+            let dir = signed_snapshot_datadir(tag);
+            if mode == "consensus" {
+                std::fs::write(attested_snapshot_record(&dir), b"v2").unwrap();
+            }
+            let conf = dir.join("keyless.conf");
+            std::fs::write(&conf, "server=1\nincludeconf=pins.conf\n").unwrap();
+            std::fs::write(
+                dir.join("pins.conf"),
+                format!("matmultrustedpubkey={leftover}\n"),
+            )
+            .unwrap();
+            let (_, args, _) = build_node_command(btxd, &dir, &conf, backend);
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == &format!("-matmultrustedpubkey={leftover}")),
+                "{tag}: already pinned by pins.conf, pushed again: {args:?}"
+            );
+            for pubkey in BTX_TRUSTED_ATTESTATION_PUBKEYS {
+                if pubkey == leftover {
+                    continue;
+                }
+                assert!(
+                    args.iter()
+                        .any(|a| a == &format!("-matmultrustedpubkey={pubkey}")),
+                    "{tag}: the other keys still belong: {args:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The signer's own pin is left out when an included file already pins
+    /// that key, the same as for `btx_rw.conf`.
+    #[test]
+    fn a_signer_already_pinned_in_an_included_conf_is_not_pinned_again() {
+        let dir = signed_snapshot_datadir("self-pin-include");
+        let wif = crate::signer::generate_wif();
+        let pubkey = crate::signer::wif_to_pubkey_hex(&wif).unwrap();
+        std::fs::write(dir.join(crate::signer::SIGNER_KEY_FILE), format!("{wif}\n")).unwrap();
+        let conf = dir.join("signing.conf");
+        std::fs::write(
+            &conf,
+            "server=1\nmatmulattestationsignerkeyfile=attestation-signer.key\nincludeconf=pins.conf\n",
+        )
+        .unwrap();
+        assert_eq!(signing_key_self_pin(&conf, &dir), Some(pubkey.clone()));
+        std::fs::write(
+            dir.join("pins.conf"),
+            format!("matmultrustedpubkey={pubkey}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            signing_key_self_pin(&conf, &dir),
+            None,
+            "pins.conf already pins the signer's own key"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

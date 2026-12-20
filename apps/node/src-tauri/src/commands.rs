@@ -6016,7 +6016,7 @@ fn signature_evidence(
         btx_core::watchdog::where_missing_keys_are_set(
             &missing,
             &btx_core::node::rw_conf_pins(&datadir.join(RW_CONF)),
-            &btx_core::node::conf_pins(&datadir.join(FASTSTART_CONF)),
+            &btx_core::node::conf_pins_with_includes(&datadir.join(FASTSTART_CONF), datadir),
         )
     };
     Some(btx_core::watchdog::SignatureEvidence {
