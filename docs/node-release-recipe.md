@@ -391,7 +391,14 @@ called it final, so this engine too is resolved by SHA everywhere.
 * **Upstream now publishes a macOS arm64 archive** (`bb252e23…`, 39,148,227
   bytes). `stage-node-pkg.sh` (the contributor path) downloads it; the release
   path stays our source build (`btxd-macos.yml` + `stage-node-pkg-mac-source.sh`),
-  which run 50551491035 built green.
+  which run 50551491035 built green. Compared file by file on 2026-12-20:
+  upstream's `bin/btxd` is a shell wrapper around `libexec/btxd.real`, which
+  needs Homebrew's libevent, sqlite and zeromq (the wrapper says so when they
+  are missing), ships ten precompiled `.metallib` files and nine more tools,
+  and embeds Python 3.13. Ours is `btxd` and `btx-cli` from a depends build
+  with no Homebrew dependency, embedding Python 3.14.10 as on Linux. Both
+  carry cryptography 51.0.1 and cffi 2.1.1. A user's Mac has no Homebrew, so
+  upstream's archive is not a release engine for easyNode.
 * **Trusted mirror fixes upstream asks signers to take first:** attestation
   requests for a block still validating are no longer strikes, the
   per-netgroup budget no longer bans an honest attestor, and a `HAVE_DATA`
