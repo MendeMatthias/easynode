@@ -8237,6 +8237,10 @@ const SIGNING_KEY_OPTIONS: [&str; 3] = [
 /// starts `matmulattestationsignerkeyfile=` once trimmed) leaves in place:
 /// the other two options, and the app's own in another spelling
 /// (`key = x`, `main.key=x`), which the engine still reads.
+///
+/// And any of them in a file faststart.conf names with `includeconf=`
+/// (`btx_core::node::included_confs`): the engine reads it as part of
+/// faststart.conf, and the start path never edits it.
 fn signing_key_the_app_does_not_manage(datadir: &Path) -> bool {
     let conf = datadir.join("faststart").join("faststart.conf");
     let removed = format!("{}=", btx_core::signer::SIGNER_KEY_CONF_KEY);
@@ -8244,6 +8248,9 @@ fn signing_key_the_app_does_not_manage(datadir: &Path) -> bool {
         || conf_key_lines(&conf, &SIGNING_KEY_OPTIONS)
             .iter()
             .any(|l| !l.trim().starts_with(&removed))
+        || btx_core::node::included_confs(&conf, datadir)
+            .iter()
+            .any(|included| !conf_key_lines(included, &SIGNING_KEY_OPTIONS).is_empty())
 }
 
 /// Would a validating node's one mirror launch even be tried here, apart
@@ -14410,6 +14417,29 @@ mod signed_start_tests {
             mirror_load_step(true, false, true, true),
             MirrorLoadStep::KeyElsewhere
         );
+    }
+
+    /// A signing key in a file faststart.conf includes is one the app does
+    /// not manage, in any spelling: the start path never edits that file.
+    /// One only an included file includes is not read by the engine.
+    #[test]
+    fn a_signing_key_in_an_included_conf_is_one_the_app_does_not_manage() {
+        let dir = fresh_validating_datadir();
+        let conf = dir.path().join("faststart").join("faststart.conf");
+        std::fs::create_dir_all(conf.parent().unwrap()).unwrap();
+        std::fs::write(&conf, "includeconf=more.conf\n").unwrap();
+        assert!(!signing_key_the_app_does_not_manage(dir.path()));
+        let more = dir.path().join("more.conf");
+        std::fs::write(&more, "matmulattestationsignerkeyfile=k.key\n").unwrap();
+        assert!(signing_key_the_app_does_not_manage(dir.path()));
+        assert!(!mirror_launch_available(dir.path()));
+        std::fs::write(&more, "includeconf=deeper.conf\n").unwrap();
+        std::fs::write(
+            dir.path().join("deeper.conf"),
+            "matmulattestationsignerkey=L1abc\n",
+        )
+        .unwrap();
+        assert!(!signing_key_the_app_does_not_manage(dir.path()));
     }
 
     /// Controller note 3: Task 4's Fast-forward offer asks this before it

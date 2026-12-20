@@ -8,6 +8,13 @@ root).
 
 ## [Unreleased]
 
+- **The conf checks read included files too.** A file that faststart.conf
+  names with `includeconf=` is read by the node as part of faststart.conf.
+  The check that keeps SwapNet off when a conf sets an option this app does
+  not manage, and the check for a signing key the app does not manage (which
+  keeps the node off the mirror launch and off signing for the swarm), now
+  read those files as well. Like the node, they follow one level only.
+
 ## [0.10.0] - 2026-12-20 · linux + windows (no mac build; the mac stays on the version it has)
 
 **Engine BTX v0.34.18, and SwapNet inside, off unless you switch it on (PRs

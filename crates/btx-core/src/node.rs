@@ -3061,6 +3061,52 @@ pub fn rw_conf_pins(rw_conf: &Path) -> Vec<String> {
     pins_read(rw_conf, true)
 }
 
+/// The files `conf` names with `includeconf=`, which the engine reads as
+/// part of it (`common/config.cpp` `ReadConfigFiles`, at `6a971bc6`). Only
+/// the conf given with `-conf` names them: the engine ignores an
+/// `includeconf` inside an included file (it only warns) and never reads one
+/// from `btx_rw.conf`, so neither is followed here. A relative name is taken
+/// from `datadir` (`AbsPathForConfigVal(.., net_specific=false)`), an
+/// absolute one as it stands.
+///
+/// A line is cut at the first `#` and trimmed; `[name]` headers are skipped;
+/// a line is split at the first `=`, both halves trimmed; any `section.`
+/// prefix is dropped; an empty value names nothing. The engine follows only
+/// the default section and the chain's, and drops names listed before a
+/// `noincludeconf`. This follows every section and ignores the negation, so a
+/// check that walks these files sees at least what the engine reads.
+pub fn included_confs(conf: &Path, datadir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(conf) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let name = name.rsplit('.').next().unwrap_or(name);
+        let value = value.trim();
+        if name != "includeconf" || value.is_empty() {
+            continue;
+        }
+        let named = Path::new(value);
+        let path = if named.is_absolute() {
+            named.to_path_buf()
+        } else {
+            datadir.join(named)
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// The engine's `InterpretBool` (`common/args.cpp:65-70` at `84b998b4`),
 /// backed by `LocaleIndependentAtoi<int>` (`util/strencodings.h:119-144`):
 /// an empty value reads true. Otherwise, leading whitespace and a single
