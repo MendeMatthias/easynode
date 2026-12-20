@@ -8,6 +8,14 @@ root).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-20 · linux + windows (no mac build; the mac stays on the version it has)
+
+**Engine BTX v0.34.18, and SwapNet inside, off unless you switch it on (PRs
+#267 to #273).** A node that only syncs or signs changes nothing it does: the
+new engine has no consensus change for a node at the tip, and SwapNet starts
+only when you switch it on in Settings. The live signer behind the trusted
+mirrors has run this engine since 2026-12-20.
+
 - **SwapNet publishes no contact, whatever a conf file says** (security
   audit, 2026-12-20). With SwapNet switched on, the node now starts with an
   empty `-swapneturl=` and `-swapnetendpoint=` on BTX 0.34.18, so a URL or
@@ -51,9 +59,9 @@ root).
   a swap you approved." Off, every launch still passes `-swapnet=0`. On, the
   node starts with `-swapnet=1` and `-swapnetwallet=<this app's wallet>`,
   naming no mode, so SwapNet's own default applies (taker when unset, and a
-  mode the owner saved in SwapNet is kept), and never with `-swapneturl`,
-  `-swapnetendpoint` or `-swapnetdirectory`, so this node
-  publishes no contact. No migration turns it on, and it is refused on a node
+  mode the owner saved in SwapNet is kept), with `-swapneturl=` and
+  `-swapnetendpoint=` left empty and never with `-swapnetdirectory`, so
+  this node publishes no contact. No migration turns it on, and it is refused on a node
   that signs blocks for mirrors (the swarm's gate).
   - **Recovery near an ML-DSA switch-off height.** When
     `getblockchaininfo.pq_signing.mldsa_disable_height` is set and the tip
