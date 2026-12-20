@@ -2076,6 +2076,14 @@ async fn start_node_once(app: &AppHandle, state: &AppState) -> Result<(), String
             &format!("SwapNet's launch marker could not be changed: {e}"),
         );
     }
+    // The spawn reads the marker, not `swapnet_choice`: a marker that would not
+    // go would start SwapNet past the switch, the signer gate and a hold. Stop
+    // here instead. One that is missing where it was wanted only means off.
+    if btx_core::swapnet::marker_overreaches(&datadir, swapnet_choice.wanted.as_ref()) {
+        let said = btx_core::swapnet::stuck_marker_sentence(&datadir);
+        setup_log(&datadir, &said);
+        return Err(said);
+    }
     let paths = match &swarm_root {
         Some(root) => {
             setup_log(
@@ -13189,6 +13197,40 @@ mod tests {
                      NODE_RELEASE_COMMIT is {NODE_RELEASE_COMMIT}; move them together"
                 );
             }
+        }
+    }
+
+    /// btxd-windows.yml checks out btxchain/btx, so it cannot read
+    /// NODE_RELEASE_COMMIT and spells the commit out twice: the dispatch
+    /// default and the `BTXCHAIN_REF` fallback a push build uses. On
+    /// 2026-12-20 the default moved to 6a971bc6 and the fallback stayed on
+    /// 074dac16, so a push build would have built the old engine (and then
+    /// failed its cryptography pin). Both must name the commit the app ships.
+    #[test]
+    fn the_windows_engine_build_defaults_to_the_shipped_commit() {
+        if NODE_RELEASE_COMMIT.is_empty() {
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.github/workflows/btxd-windows.yml");
+        let yml = std::fs::read_to_string(&path).unwrap();
+        let default = yml
+            .lines()
+            .find(|l| l.trim_start().starts_with("default:") && l.contains('"'))
+            .expect("the btxchain_ref dispatch default");
+        let fallback = yml
+            .lines()
+            .find(|l| l.trim_start().starts_with("BTXCHAIN_REF:"))
+            .expect("the BTXCHAIN_REF line");
+        for (what, line) in [
+            ("dispatch default", default),
+            ("BTXCHAIN_REF fallback", fallback),
+        ] {
+            assert!(
+                line.contains(NODE_RELEASE_COMMIT),
+                "btxd-windows.yml's {what} must be NODE_RELEASE_COMMIT \
+                 ({NODE_RELEASE_COMMIT}): {line}"
+            );
         }
     }
 
