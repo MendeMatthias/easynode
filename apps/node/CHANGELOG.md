@@ -8,6 +8,11 @@ root).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-21 · linux + windows (no mac build; the mac stays on the version it has)
+
+**One fix from the security audit (PR #275).** Nothing else changes: the
+engine is still BTX v0.34.18, and SwapNet is still off unless you switch it on.
+
 - **The conf checks read included files too.** A file that faststart.conf
   names with `includeconf=` is read by the node as part of faststart.conf.
   The check that keeps SwapNet off when a conf sets an option this app does
