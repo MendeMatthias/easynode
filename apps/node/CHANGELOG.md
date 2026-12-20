@@ -8,6 +8,11 @@ root).
 
 ## [Unreleased]
 
+- **SwapNet's wallet is loaded again after the node restarts.** btxd does
+  not reload a wallet by itself, so with SwapNet switched on it ran unbound
+  ("Bound wallet is not loaded") after every restart until the Wallet screen
+  was opened. The app now loads it a minute after each start and checks again
+  every five minutes.
 - **A witness may trail its peers by a few blocks and still say "unspent"**
   (`btx-witness --max-blocks-behind <n>`, 0 to 12, default 3; the app uses 3).
   0.9.2 allowed one block, and witness-1, whose node trails its peers by 2 to

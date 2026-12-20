@@ -4203,6 +4203,10 @@ fn spawn_chain_agreement_checker(state: &AppState, gen: u64) {
             // (`btx_core::swapnet::mode_for`); one more read-only call every
             // five minutes.
             btx_core::swapnet::note_from_node(&rpc, &node_datadir()).await;
+            // SwapNet's wallet, which btxd does not reload after a restart.
+            if let Some(name) = btx_core::swapnet::keep_wallet_loaded(&rpc, &node_datadir()).await {
+                eprintln!("[node-app] SwapNet: loaded its wallet {name} after the node started");
+            }
             let ask = rpc.clone();
             let agreement = btx_core::chain_agreement::check(
                 &client,
