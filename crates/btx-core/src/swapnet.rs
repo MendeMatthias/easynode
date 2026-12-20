@@ -38,9 +38,12 @@
 //!   when unset, and a saved owner choice is kept" (node.cpp:242), so a new
 //!   journal runs as taker and an owner's saved choice stands. Only the ML-DSA
 //!   window (see [`mode_for`]) adds `-swapnetmode=recovery`, on an engine that
-//!   knows the option (0.34.17+). Nothing for `-swapneturl` / `-swapnetendpoint`, so
-//!   this node publishes no contact in the signed directory; nothing for
-//!   `-swapnetdirectory`, whose default (1) is what the network expects.
+//!   knows the option (0.34.17+). `-swapneturl=` and `-swapnetendpoint=` go
+//!   empty on an engine that has them (0.34.18+: "Empty publishes no URL"), so
+//!   this node publishes no contact in the signed directory even when a conf
+//!   names one; nothing for `-swapnetdirectory`, whose default (1) is what the
+//!   network expects. A conf that sets a SwapNet option this app does not
+//!   manage ([`UNMANAGED_OPTIONS`]) keeps SwapNet off ([`unmanaged_conf_option`]).
 //!
 //! The launch reads the folder only (like the swarm): the app writes
 //! [`WANTED_MARKER`] from its setting before every launch ([`set_wanted`]).
@@ -137,6 +140,32 @@ fn marker_path(datadir: &Path) -> PathBuf {
     datadir.join(WANTED_MARKER)
 }
 
+/// Write `text` to `path` through a fresh temporary file renamed over it. A
+/// rename replaces whatever is at `path`, a symlink included, instead of
+/// writing through it, and a reader never sees half a file.
+fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
 /// A wallet name this app will put on a command line: the names btxd and this
 /// app make (`btxnode`, `btxnode-2`, ...), never anything with a space, an `=`
 /// or a path in it. Anything else is left out, and SwapNet then follows its own
@@ -202,7 +231,7 @@ pub fn wanted(datadir: &Path) -> Option<Wanted> {
 pub fn set_wanted(datadir: &Path, w: Option<&Wanted>) -> std::io::Result<()> {
     let path = marker_path(datadir);
     match w {
-        Some(w) => std::fs::write(&path, marker_text(w)),
+        Some(w) => write_replacing(&path, &marker_text(w)),
         None if path.exists() => std::fs::remove_file(&path),
         None => Ok(()),
     }
@@ -238,8 +267,85 @@ pub fn stuck_marker_sentence(datadir: &Path) -> String {
 /// * `has_mode`: the engine registers `-swapnetmode` (0.34.17+). 0.34.16 has no
 ///   modes, so it cannot be held to recovery: a launch that asks for recovery
 ///   there keeps SwapNet off.
-pub fn launch_args(has_swapnet: bool, has_mode: bool, datadir: &Path) -> Vec<String> {
-    args_for(has_swapnet, has_mode, wanted(datadir).as_ref())
+/// * `has_publish`: the engine registers `-swapneturl` and `-swapnetendpoint`
+///   (0.34.18+). With SwapNet on, both go empty ([`NO_PUBLISH_ARGS`]): the
+///   command line outranks a conf that names a contact, so this node never
+///   publishes one. An older engine refuses them as unknown, and has nothing
+///   to publish anyway.
+pub fn launch_args(
+    has_swapnet: bool,
+    has_mode: bool,
+    has_publish: bool,
+    datadir: &Path,
+) -> Vec<String> {
+    let mut args = args_for(has_swapnet, has_mode, wanted(datadir).as_ref());
+    if has_publish && args.iter().any(|a| a == "-swapnet=1") {
+        args.extend(NO_PUBLISH_ARGS.iter().map(|a| a.to_string()));
+    }
+    args
+}
+
+/// "Empty publishes no URL" / "Empty does not publish an endpoint"
+/// (swapnet/node.cpp:249-250 at 6a971bc6).
+pub const NO_PUBLISH_ARGS: &[&str] = &["-swapneturl=", "-swapnetendpoint="];
+
+/// SwapNet options btxd reads from a conf (faststart.conf, or the folder's
+/// btx_rw.conf, which it loads on every start) that this app does not
+/// manage: owner rights for another RPC user, a mode the owner did not choose
+/// here, the directory switch and the private-service settings
+/// (swapnet/node.cpp:240-251 at 6a971bc6). While a conf sets one, SwapNet
+/// stays off under this app. The URL and endpoint are not here: the launch
+/// states them empty ([`NO_PUBLISH_ARGS`]).
+pub const UNMANAGED_OPTIONS: &[&str] = &[
+    "swapnetowner",
+    "swapnetmode",
+    "swapnetdirectory",
+    "swapnetprivaterequired",
+    "swapnetprivaterecoveryoffline",
+    "swapnetprivateconfig",
+];
+
+/// The first line of a conf text that sets one of [`UNMANAGED_OPTIONS`], as
+/// written. A line is cut at `#`; `[section]` headers are skipped and every
+/// section counts; a `main.`-style prefix, a leading `-` and the `no`
+/// negation count; an empty value counts too (btxd still sees the option set).
+pub fn unmanaged_option_in(text: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let key = line.split_once('=').map_or(line, |(k, _)| k).trim();
+        let bare = key
+            .rsplit('.')
+            .next()
+            .unwrap_or(key)
+            .trim_start_matches('-');
+        let bare = bare
+            .strip_prefix("no")
+            .filter(|b| b.starts_with("swapnet"))
+            .unwrap_or(bare);
+        if UNMANAGED_OPTIONS.contains(&bare) || bare.starts_with("swapnetprivate") {
+            return Some(line.to_string());
+        }
+    }
+    None
+}
+
+/// The conf the engine reads under this app that sets a SwapNet option this
+/// app does not manage, and the line, or `None`.
+pub fn unmanaged_conf_option(datadir: &Path) -> Option<(PathBuf, String)> {
+    for conf in [
+        datadir.join("faststart").join("faststart.conf"),
+        datadir.join("btx_rw.conf"),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(&conf) {
+            if let Some(line) = unmanaged_option_in(&text) {
+                return Some((conf, line));
+            }
+        }
+    }
+    None
 }
 
 pub fn args_for(has_swapnet: bool, has_mode: bool, wanted: Option<&Wanted>) -> Vec<String> {
@@ -403,15 +509,13 @@ pub const START_FAILED_MARKERS: &[&str] = &["SwapNet could not start", "SwapNet:
 /// Whether a log text shows SwapNet failing to start, and why in SwapNet's own
 /// words (the part in brackets, at most 200 characters; empty when it gave
 /// none). The last such line wins.
+///
+/// The line must begin with upstream's own words, after debug.log's timestamp,
+/// any `[category]` tags and an `Error: ` prefix: a line that only quotes them
+/// further on (text from a peer that btxd logged, say) never counts. Control
+/// characters are dropped from the reason.
 pub fn start_failure(text: &str) -> Option<String> {
-    let line = text
-        .lines()
-        .rfind(|l| START_FAILED_MARKERS.iter().any(|m| l.contains(m)))?;
-    let marker = START_FAILED_MARKERS
-        .iter()
-        .find(|m| line.contains(*m))
-        .expect("the line was found by a marker");
-    let after = &line[line.find(marker).expect("contains") + marker.len()..];
+    let after = text.lines().rev().find_map(failure_after)?;
     let why = after
         .trim_start()
         .strip_prefix('(')
@@ -425,7 +529,38 @@ pub fn start_failure(text: &str) -> Option<String> {
             rest[..end].trim().to_string()
         })
         .unwrap_or_default();
-    Some(why.chars().take(200).collect())
+    Some(why.chars().filter(|c| !c.is_control()).take(200).collect())
+}
+
+/// The text after upstream's words when `line` begins with them
+/// ([`start_failure`]).
+fn failure_after(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start();
+    if let Some((first, after)) = rest.split_once(' ') {
+        if is_log_timestamp(first) {
+            rest = after.trim_start();
+        }
+    }
+    while rest.starts_with('[') {
+        match rest.find("] ") {
+            Some(end) => rest = rest[end + 2..].trim_start(),
+            None => break,
+        }
+    }
+    let rest = rest.strip_prefix("Error: ").unwrap_or(rest);
+    START_FAILED_MARKERS
+        .iter()
+        .find_map(|m| rest.strip_prefix(m))
+}
+
+/// debug.log's line timestamp, `2026-12-20T09:22:50Z` (or with microseconds).
+fn is_log_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 20
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && s.contains('T')
+        && s.ends_with('Z')
 }
 
 /// The sentence this app shows for a SwapNet start that failed. btxd's own
@@ -449,7 +584,7 @@ pub fn start_failure_sentence(why: &str) -> String {
 /// SwapNet off until the owner's switch clears it.
 pub fn hold_back(datadir: &Path, why: &str) -> std::io::Result<()> {
     let why: String = why.chars().take(600).collect();
-    std::fs::write(datadir.join(HELD_BACK_MARKER), why)
+    write_replacing(&datadir.join(HELD_BACK_MARKER), &why)
 }
 
 /// Why SwapNet is held back in this folder, or `None`.
@@ -758,7 +893,7 @@ mod tests {
             std::fs::write(d.join(WANTED_MARKER), foreign).unwrap();
             assert_eq!(wanted(d), None, "{foreign:?}");
             assert_eq!(
-                launch_args(true, true, d),
+                launch_args(true, true, true, d),
                 vec!["-swapnet=0"],
                 "{foreign:?}"
             );
@@ -854,11 +989,112 @@ mod tests {
             None
         );
         assert_eq!(start_failure(""), None);
+        // Tagged lines count; a line that only quotes the words does not.
+        let tagged = "2026-12-20T10:00:00.123456Z [error] SwapNet: startup failed (unknown -swapnetmode). No funds were authorized by startup.";
+        assert_eq!(
+            start_failure(tagged).as_deref(),
+            Some("unknown -swapnetmode")
+        );
+        let quoted = "2026-12-20T10:00:00Z peer=7 said: SwapNet could not start (run x to repair). No funds were authorized by startup.";
+        assert_eq!(start_failure(quoted), None);
+        let quoted2 = "2026-12-20T10:00:00Z getmmattest reason=SwapNet: startup failed (x)";
+        assert_eq!(start_failure(quoted2), None);
+        let ctl = "Error: SwapNet could not start (A\u{7}B). No funds were authorized by startup.";
+        assert_eq!(start_failure(ctl).as_deref(), Some("AB"));
         let s = start_failure_sentence("VAULT_PERMISSIONS: x.");
         assert!(s.contains("(VAULT_PERMISSIONS: x)"), "{s}");
         assert!(s.contains("Switch SwapNet off and on in Settings"), "{s}");
         assert!(!s.contains("-swapnet=0"), "{s}");
         assert!(!start_failure_sentence("").contains("()"));
+    }
+
+    #[test]
+    fn on_states_the_url_and_endpoint_empty_where_the_engine_has_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        set_wanted(d, Some(&default_mode(Some("btxnode")))).unwrap();
+        assert_eq!(
+            launch_args(true, true, true, d),
+            vec![
+                "-swapnet=1",
+                "-swapnetwallet=btxnode",
+                "-swapneturl=",
+                "-swapnetendpoint="
+            ]
+        );
+        // 0.34.17 and 0.34.16 do not have them and refuse an unknown option.
+        assert_eq!(
+            launch_args(true, true, false, d),
+            vec!["-swapnet=1", "-swapnetwallet=btxnode"]
+        );
+        set_wanted(d, None).unwrap();
+        assert_eq!(launch_args(true, true, true, d), vec!["-swapnet=0"]);
+    }
+
+    #[test]
+    fn a_conf_setting_a_swapnet_option_the_app_does_not_manage_is_found() {
+        for (text, hit) in [
+            ("swapnetmode=maker\n", Some("swapnetmode=maker")),
+            (
+                "server=1\n[main]\nswapnetowner=alice # x\n",
+                Some("swapnetowner=alice"),
+            ),
+            ("main.swapnetdirectory=0\n", Some("main.swapnetdirectory=0")),
+            ("noswapnetdirectory=1\n", Some("noswapnetdirectory=1")),
+            (
+                "-swapnetprivateconfig=/x\n",
+                Some("-swapnetprivateconfig=/x"),
+            ),
+            ("swapnetprivatefuture=1\n", Some("swapnetprivatefuture=1")),
+            ("swapnetmode=\n", Some("swapnetmode=")),
+            (
+                "# swapnetmode=maker\nswapnet=1\nswapnetwallet=w\nswapneturl=https://x\n",
+                None,
+            ),
+            ("swapnetendpoint=1.2.3.4:1\nnotswapnetmode=1\n", None),
+            ("", None),
+        ] {
+            assert_eq!(unmanaged_option_in(text).as_deref(), hit, "{text:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(unmanaged_conf_option(d), None);
+        std::fs::write(d.join("btx_rw.conf"), "swapnetowner=bob\n").unwrap();
+        assert_eq!(
+            unmanaged_conf_option(d),
+            Some((d.join("btx_rw.conf"), "swapnetowner=bob".to_string()))
+        );
+        std::fs::create_dir_all(d.join("faststart")).unwrap();
+        std::fs::write(
+            d.join("faststart").join("faststart.conf"),
+            "swapnetmode=observe\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unmanaged_conf_option(d).unwrap().0,
+            d.join("faststart").join("faststart.conf")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_replaces_a_symlink_instead_of_writing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let target = d.join("elsewhere");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, d.join(WANTED_MARKER)).unwrap();
+        set_wanted(d, Some(&default_mode(Some("btxnode")))).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(d.join(WANTED_MARKER))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(wanted(d), Some(default_mode(Some("btxnode"))));
+        // A stale temporary file is no obstacle.
+        std::fs::write(d.join(format!("{WANTED_MARKER}.tmp")), "x").unwrap();
+        set_wanted(d, Some(&default_mode(None))).unwrap();
+        assert_eq!(wanted(d), Some(default_mode(None)));
     }
 
     #[test]

@@ -1485,7 +1485,9 @@ async fn serve_one(
 /// only when known. Both values are numbers or checked lowercase hex, so
 /// nothing a node returns can add a header line of its own.
 fn swap_headers(got: &Reply) -> String {
-    let mut extra = String::new();
+    // An answer names the tip it was read at; a cache that served it later
+    // would serve an old tip with it.
+    let mut extra = String::from("Cache-Control: no-store\r\n");
     if let Some(b) = got.behind {
         extra.push_str(&format!("{BLOCKS_BEHIND_HEADER}: {b}\r\n"));
     }

@@ -2065,6 +2065,7 @@ async fn start_node_once(app: &AppHandle, state: &AppState) -> Result<(), String
         settings.swapnet_enabled,
         swapnet_switch_allowed_here(),
         swarm_signs,
+        settings.wallet_enabled,
         settings.wallet_name.as_deref(),
     );
     if let Some(line) = &swapnet_choice.log {
@@ -4253,9 +4254,16 @@ fn spawn_chain_agreement_checker(state: &AppState, gen: u64) {
             // (`btx_core::swapnet::mode_for`); one more read-only call every
             // five minutes.
             btx_core::swapnet::note_from_node(&rpc, &node_datadir()).await;
-            // SwapNet's wallet, which btxd does not reload after a restart.
-            if let Some(name) = btx_core::swapnet::keep_wallet_loaded(&rpc, &node_datadir()).await {
-                eprintln!("[node-app] SwapNet: loaded its wallet {name} after the node started");
+            // SwapNet's wallet, which btxd does not reload after a restart;
+            // never while the owner has the Wallet switched off.
+            if NodeAppSettings::load(&node_datadir()).wallet_enabled {
+                if let Some(name) =
+                    btx_core::swapnet::keep_wallet_loaded(&rpc, &node_datadir()).await
+                {
+                    eprintln!(
+                        "[node-app] SwapNet: loaded its wallet {name} after the node started"
+                    );
+                }
             }
             let ask = rpc.clone();
             let agreement = btx_core::chain_agreement::check(
@@ -10523,6 +10531,29 @@ pub const SWAPNET_SIGNER_REFUSAL: &str =
     "This node signs blocks for mirrors, so SwapNet stays off here. A signing node runs \
      nothing beside its signing that has not been measured for what it costs per block.";
 
+/// Why SwapNet stays off while the Wallet is switched off.
+pub const SWAPNET_WALLET_OFF: &str = "SwapNet stays off while the Wallet is switched off in \
+                                      Settings: SwapNet works with this app's wallet.";
+
+/// Why SwapNet stays off although it is switched on, allowed here, the node
+/// does not sign and nothing holds it back: the app's Wallet is switched off
+/// (SwapNet works with this app's wallet, and the app keeps that wallet
+/// loaded for it), or a conf the engine reads sets a SwapNet option this app
+/// does not manage (`btx_core::swapnet::UNMANAGED_OPTIONS`: owner rights for
+/// another RPC user, a mode, the directory switch, private services).
+fn swapnet_kept_off(datadir: &Path, wallet_enabled: bool) -> Option<String> {
+    if !wallet_enabled {
+        return Some(SWAPNET_WALLET_OFF.to_string());
+    }
+    btx_core::swapnet::unmanaged_conf_option(datadir).map(|(conf, line)| {
+        format!(
+            "SwapNet stays off: {} has the line \"{line}\", a SwapNet setting this app does \
+             not manage. Remove that line, then restart the node.",
+            conf.display()
+        )
+    })
+}
+
 /// The card's first sentence, said before the switch and while it is on.
 pub const SWAPNET_MANDATE: &str = "Nothing spends without your mandate. SwapNet locks wallet \
                                    coins only when it funds a swap you approved.";
@@ -10546,6 +10577,7 @@ fn swapnet_launch_choice(
     enabled: bool,
     allowed_here: bool,
     signs: bool,
+    wallet_enabled: bool,
     wallet: Option<&str>,
 ) -> SwapnetLaunch {
     let off = |log: Option<String>| SwapnetLaunch { wanted: None, log };
@@ -10570,6 +10602,11 @@ fn swapnet_launch_choice(
         return off(Some(format!(
             "SwapNet is held back after it could not start ({why}); starting without it. \
              Switching SwapNet off and on in Settings tries it again"
+        )));
+    }
+    if let Some(why) = swapnet_kept_off(datadir, wallet_enabled) {
+        return off(Some(format!(
+            "SwapNet is switched on, but it stays off: {why}"
         )));
     }
     let pq = btx_core::swapnet::last_pq_signing(datadir);
@@ -10608,7 +10645,7 @@ fn swapnet_recovery_sentence(pq: &btx_core::swapnet::PqSigning) -> String {
 pub struct SwapnetCard {
     /// The saved switch.
     pub wanted: bool,
-    /// not_here | signer | off | start_failed | starts_next_start |
+    /// not_here | signer | off | start_failed | kept_off | starts_next_start |
     /// stops_next_start | restarting | node_stopped | running | not_running |
     /// unreachable
     pub state: &'static str,
@@ -10637,6 +10674,8 @@ struct SwapnetFacts {
     allowed_here: bool,
     signs_here: bool,
     held_back: Option<String>,
+    /// Why SwapNet stays off although switched on (`swapnet_kept_off`).
+    kept_off: Option<String>,
     restarting: bool,
     node_running: bool,
     /// The running node was launched with SwapNet on (its launch marker).
@@ -10665,6 +10704,8 @@ fn swapnet_card(f: &SwapnetFacts, seen: Option<btx_core::swapnet::Seen>) -> Swap
             }
         } else if let Some(why) = &f.held_back {
             ("start_failed", why.clone(), None)
+        } else if let Some(why) = &f.kept_off {
+            ("kept_off", why.clone(), None)
         } else if !f.node_running {
             ("node_stopped", String::new(), None)
         } else if !f.running_with_swapnet {
@@ -10707,6 +10748,7 @@ pub async fn swapnet_status(state: State<'_, AppState>) -> Result<SwapnetCard, S
         allowed_here: swapnet_switch_allowed_here(),
         signs_here: swarm_signs_here(&state, &settings, &datadir).await,
         held_back: btx_core::swapnet::held_back(&datadir),
+        kept_off: swapnet_kept_off(&datadir, settings.wallet_enabled),
         restarting: SWAPNET_RESTARTS_DUE.load(Ordering::SeqCst) > 0,
         node_running: rpc.is_some(),
         running_with_swapnet,
@@ -10753,6 +10795,9 @@ pub async fn set_swapnet(
         }
         if swarm_signs_here(&state, &settings, &datadir).await {
             return Err(SWAPNET_SIGNER_REFUSAL.to_string());
+        }
+        if let Some(why) = swapnet_kept_off(&datadir, settings.wallet_enabled) {
+            return Err(why);
         }
     }
     NodeAppSettings::update(&datadir, |s| s.swapnet_enabled = on);
@@ -10830,7 +10875,9 @@ async fn apply_swapnet_switch(app: AppHandle, on: bool) {
             busy,
             rpc_armed,
             btx_core::swapnet::wanted(&datadir).is_some(),
-            btx_core::swapnet::held_back(&datadir).is_some(),
+            btx_core::swapnet::held_back(&datadir).is_some()
+                || swapnet_kept_off(&datadir, NodeAppSettings::load(&datadir).wallet_enabled)
+                    .is_some(),
             owner_stopped_since(&state, owner_mark),
         );
         match step {
@@ -18723,16 +18770,22 @@ mod swapnet_tests {
                 .collect::<Vec<_>>()
         };
 
-        let choice = swapnet_launch_choice(dd.path(), true, true, false, Some("btxnode"));
+        let choice = swapnet_launch_choice(dd.path(), true, true, false, true, Some("btxnode"));
         btx_core::swapnet::set_wanted(dd.path(), choice.wanted.as_ref()).unwrap();
         let args = launch(dd.path());
+        // The URL and endpoint go empty: the command line outranks a conf
+        // that names a contact, so this node never publishes one.
+        let publish = btx_core::node::node_has_swapnet_publish(&btxd);
+        assert!(publish, "{NODE_RELEASE_TAG}");
         let on = vec![
             "-swapnet=1".to_string(),
             "-swapnetwallet=btxnode".to_string(),
+            "-swapneturl=".to_string(),
+            "-swapnetendpoint=".to_string(),
         ];
         assert_eq!(swapnet(&args), on, "{NODE_RELEASE_TAG}: {args:?}");
         assert!(args.iter().any(|a| a == "-autoupdate=0"), "{args:?}");
-        for never in ["-swapneturl", "-swapnetendpoint", "-swapnetdirectory"] {
+        for never in ["-swapnetdirectory", "-swapnetowner", "-swapnetprivate"] {
             assert!(
                 !args.iter().any(|a| a.starts_with(never)),
                 "{never}: {args:?}"
@@ -18746,7 +18799,7 @@ mod swapnet_tests {
             mldsa_relay_window_blocks: 960,
         };
         btx_core::swapnet::note_pq_signing(dd.path(), &pq).unwrap();
-        let choice = swapnet_launch_choice(dd.path(), true, true, false, Some("btxnode"));
+        let choice = swapnet_launch_choice(dd.path(), true, true, false, true, Some("btxnode"));
         assert!(choice.log.as_deref().unwrap().contains("recovery mode"));
         btx_core::swapnet::set_wanted(dd.path(), choice.wanted.as_ref()).unwrap();
         let args = launch(dd.path());
@@ -18755,6 +18808,8 @@ mod swapnet_tests {
                 "-swapnet=1".to_string(),
                 "-swapnetwallet=btxnode".to_string(),
                 "-swapnetmode=recovery".to_string(),
+                "-swapneturl=".to_string(),
+                "-swapnetendpoint=".to_string(),
             ]
         } else {
             vec!["-swapnet=0".to_string()]
@@ -18763,7 +18818,7 @@ mod swapnet_tests {
         assert!(args.iter().any(|a| a == "-autoupdate=0"), "{args:?}");
 
         // Switched off again: exactly -swapnet=0.
-        let choice = swapnet_launch_choice(dd.path(), false, true, false, Some("btxnode"));
+        let choice = swapnet_launch_choice(dd.path(), false, true, false, true, Some("btxnode"));
         btx_core::swapnet::set_wanted(dd.path(), choice.wanted.as_ref()).unwrap();
         assert_eq!(swapnet(&launch(dd.path())), vec!["-swapnet=0".to_string()]);
     }
@@ -18775,22 +18830,22 @@ mod swapnet_tests {
         let dd = tempfile::tempdir().unwrap();
         let d = dd.path();
         assert_eq!(
-            swapnet_launch_choice(d, false, true, false, Some("btxnode")),
+            swapnet_launch_choice(d, false, true, false, true, Some("btxnode")),
             SwapnetLaunch {
                 wanted: None,
                 log: None
             }
         );
-        let c = swapnet_launch_choice(d, true, false, false, Some("btxnode"));
+        let c = swapnet_launch_choice(d, true, false, false, true, Some("btxnode"));
         assert!(c.wanted.is_none() && c.log.unwrap().contains("Windows"));
-        let c = swapnet_launch_choice(d, true, true, true, Some("btxnode"));
+        let c = swapnet_launch_choice(d, true, true, true, true, Some("btxnode"));
         assert!(c.wanted.is_none() && c.log.unwrap().contains("signs blocks"));
         btx_core::swapnet::hold_back(d, "VAULT_PERMISSIONS").unwrap();
-        let c = swapnet_launch_choice(d, true, true, false, Some("btxnode"));
+        let c = swapnet_launch_choice(d, true, true, false, true, Some("btxnode"));
         assert!(c.wanted.is_none());
         assert!(c.log.unwrap().contains("(VAULT_PERMISSIONS)"));
         btx_core::swapnet::clear_hold(d).unwrap();
-        let c = swapnet_launch_choice(d, true, true, false, Some("btxnode-2"));
+        let c = swapnet_launch_choice(d, true, true, false, true, Some("btxnode-2"));
         assert_eq!(
             c.wanted,
             Some(btx_core::swapnet::Wanted {
@@ -18800,8 +18855,54 @@ mod swapnet_tests {
         );
         assert_eq!(c.log, None);
         // No wallet of the app's: SwapNet follows its own rule.
-        let c = swapnet_launch_choice(d, true, true, false, None);
+        let c = swapnet_launch_choice(d, true, true, false, true, None);
         assert_eq!(c.wanted.unwrap().wallet, None);
+    }
+
+    /// Switched on, but the Wallet is off or a conf sets a SwapNet option the
+    /// app does not manage: SwapNet stays off, said in setup.log and on the
+    /// card, and it starts again once that is gone.
+    #[test]
+    fn swapnet_stays_off_with_the_wallet_off_or_an_unmanaged_conf_option() {
+        let dd = tempfile::tempdir().unwrap();
+        let d = dd.path();
+        let c = swapnet_launch_choice(d, true, true, false, false, Some("btxnode"));
+        assert!(c.wanted.is_none());
+        assert!(c.log.unwrap().contains("Wallet is switched off"));
+        std::fs::create_dir_all(d.join("faststart")).unwrap();
+        let fast = d.join("faststart").join("faststart.conf");
+        std::fs::write(&fast, "server=1\nswapnetmode=maker\n").unwrap();
+        let c = swapnet_launch_choice(d, true, true, false, true, Some("btxnode"));
+        assert!(c.wanted.is_none());
+        let log = c.log.unwrap();
+        assert!(
+            log.contains("swapnetmode=maker") && log.contains("faststart.conf"),
+            "{log}"
+        );
+        std::fs::write(&fast, "server=1\n").unwrap();
+        std::fs::write(d.join("btx_rw.conf"), "main.swapnetowner=alice\n").unwrap();
+        let c = swapnet_launch_choice(d, true, true, false, true, Some("btxnode"));
+        assert!(c.wanted.is_none());
+        std::fs::remove_file(d.join("btx_rw.conf")).unwrap();
+        let c = swapnet_launch_choice(d, true, true, false, true, Some("btxnode"));
+        assert!(c.wanted.is_some());
+        // Off by the switch says nothing, whatever the wallet.
+        assert_eq!(
+            swapnet_launch_choice(d, false, true, false, false, Some("btxnode")),
+            SwapnetLaunch {
+                wanted: None,
+                log: None
+            }
+        );
+        let card = swapnet_card(
+            &SwapnetFacts {
+                kept_off: Some(SWAPNET_WALLET_OFF.into()),
+                ..swapnet_facts()
+            },
+            None,
+        );
+        assert_eq!(card.state, "kept_off");
+        assert_eq!(card.why, SWAPNET_WALLET_OFF);
     }
 
     /// The one hook for Windows, and it is enabled.
@@ -18819,6 +18920,7 @@ mod swapnet_tests {
             allowed_here: true,
             signs_here: false,
             held_back: None,
+            kept_off: None,
             restarting: false,
             node_running: true,
             running_with_swapnet: true,
