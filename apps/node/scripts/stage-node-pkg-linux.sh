@@ -21,14 +21,14 @@
 # Usage:  apps/node/scripts/stage-node-pkg-linux.sh
 set -euo pipefail
 
-VERSION="0.34.16"
+VERSION="0.34.18"
 TARBALL_URL="https://github.com/btxchain/btx/releases/download/v${VERSION}/btx-${VERSION}-x86_64-linux-gnu.tar.gz"
 # Upstream has re-generated release assets in place before, and a silent swap
-# must FAIL here, never ship unnoticed. v0.34.16 publishes a SHA256SUMS file
-# again (unsigned); this is its line for this archive, it equals GitHub's
-# asset digest, and a download on 2026-11-25 hashed to it. It pins the bytes,
-# not a signature.
-TARBALL_SHA256="9bbfff065299b3d6e863ecdeb0e54917788c1c0395cfa1d2b61bc40bf364932b"
+# must FAIL here, never ship unnoticed. v0.34.18 publishes a SHA256SUMS file
+# (unsigned) and a btx-release-manifest.json; this is the SHA256SUMS line for
+# this archive, and it equals GitHub's asset digest (read 2026-12-20, assets
+# re-cut 2026-12-15 at 6a971bc6). It pins the bytes, not a signature.
+TARBALL_SHA256="b5e5703e877b0dd162d390eea60ec5c7b58d70059a6943835926b0b1b593e07d"
 # NOTE: upstream publishes no `aarch64-linux-gnu` asset, so there is no ARM-Linux
 # node to stage. This script is x86_64-only by construction and always was; the
 # gap is called out here so nobody spends an afternoon looking for the tarball.

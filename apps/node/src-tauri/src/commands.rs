@@ -509,17 +509,59 @@ use crate::state::{
 // engine once. If the engine ever has to move under the same reported version
 // (upstream moves the tag again and we follow), the key takes the commit's
 // short SHA as a qualifier, the `-3013c2c2` shape described above.
-pub const NODE_RELEASE_TAG: &str = "v0.34.16";
+//
+// ── 2026-12-20: v0.34.18, UPSTREAM'S NEXT FINAL, THE ENGINE SWAPNET NEEDS ─────
+//
+// Tag `v0.34.18` = `6a971bc6190155bb3204bcf7fdac9389916c31a4`, GitHub "Latest"
+// since 2026-12-15. ⚠ THE TAG MOVED AGAIN, SO THE SHA IS THE PIN: upstream
+// first published `v0.34.18` at `12d49e6a` (a prerelease, 2026-11-29) and
+// moved it to 6a971bc6 when it made the release final ("swapnet: set the
+// embedded Python prefix on macOS"). Upstream `main` contains it. Not 0.34.19:
+// on 2026-12-20 that is a branch under review (btxchain/btx#1492).
+//
+// Read at the SHA against v0.34.16 (615 commits), 2026-12-19:
+//
+// * One consensus change, a relaxation: 32fe4143 applies the unshield-velocity
+//   cap only to blocks that carry a shielded bundle, so a sync from genesis no
+//   longer stops at 126,979 (#272). A node past that range does not reorg, and
+//   a 0.34.16 node at the tip does not fork from this one. No height, no
+//   checkpoint, no assumeutxo base (newest still 228000, so snapshot_spec()
+//   stays on 219000), PROTOCOL_VERSION 800002, nMLDSADisableHeight INT32_MAX
+//   on every network (so `getblockchaininfo.pq_signing` carries no
+//   `mldsa_disable_height`). No chainstate, block-index or wallet format bump.
+// * `-swapnet` now DEFAULTS TO 1 and a SwapNet start that fails is an init
+//   error. node.rs keeps passing `-swapnet=0` unless the owner switched
+//   SwapNet on. New SwapNet options: -swapnetmode, -swapnetdirectory,
+//   -swapneturl, -swapnetendpoint, -swapnetprivate*. `-autoupdate` is
+//   unchanged (still 1 on mainnet), so the launch keeps `-autoupdate=0`.
+// * Newly fatal: `-acceptstalefeeestimates` off regtest. The app never passes it.
+// * Trusted mirror: attestation requests for a block still validating are no
+//   longer refusal strikes, the per-netgroup budget no longer bans an honest
+//   attestor, and a block index with HAVE_DATA but no file position no longer
+//   aborts a trusted-mode restart. Upstream asks to move the SIGNER FIRST and
+//   to clear stale incident bans on each mirror by hand (`listbanned`,
+//   doc/attestation-refusal-recovery.md).
+// * The SwapNet worker's Python modules moved: upstream tests cryptography
+//   51.0.1 with cffi 2.1.1 (contrib/swapnet/requirements-tested-runtime.txt),
+//   and the three engine builds pin the same.
+// * Not fixed: btxchain/btx#280, so btx_core::twin_freeze stays.
+//
+// Both guards pass on the SHA (check-engine-tag.sh, check-engine-fleet-ready.sh).
+//
+// THE INSTALL KEY IS `v0.34.18`, bare, equal to what btxd reports. No release
+// ever used it, so every install re-provisions on update and fetches the
+// engine once.
+pub const NODE_RELEASE_TAG: &str = "v0.34.18";
 
 /// The exact upstream commit NODE_RELEASE_TAG names: the commit upstream's
-/// tag `v0.34.16` pointed at on 2026-11-25, AFTER upstream moved that tag once
-/// (from `d27530af`). Kept set although the key is itself an upstream tag, so
+/// tag `v0.34.18` pointed at on 2026-12-20, AFTER upstream moved that tag once
+/// (from `12d49e6a`). Kept set although the key is itself an upstream tag, so
 /// the guards, `engine_pin_ref` and the engine build workflows check out a SHA
 /// that cannot move under us, and the CI artifacts are named for the commit
 /// (`btxd-<os>-<sha>`), which is what the installer workflows' identity checks
 /// compare. A re-tag does not move this by itself, as 0.34.16 showed; re-run
 /// both guards on the new commit and choose a new key.
-pub const NODE_RELEASE_COMMIT: &str = "074dac167c26c1e091198f691ed5727817dba88a";
+pub const NODE_RELEASE_COMMIT: &str = "6a971bc6190155bb3204bcf7fdac9389916c31a4";
 
 /// The pinned assumeutxo snapshot this app bootstraps from: height 219000,
 /// [`btx_core::snapshot::v0_34_9_spec`], pinned from upstream's manifest and
@@ -9105,7 +9147,7 @@ const SWARM_ENGINE_PIN: &str = include_str!("../../engine-modelnet-linux.pin");
 /// move together. Its signature is at the same address plus `.sig`, made with
 /// the app's update key.
 const SWARM_ENGINE_RELEASE: &str =
-    "https://github.com/MendeMatthias/EasyBTX-releases/releases/download/engine-modelnet-v0.34.16";
+    "https://github.com/MendeMatthias/EasyBTX-releases/releases/download/engine-modelnet-v0.34.18";
 
 /// The folder key of the swarm engine: `~/.local/btx/<this>/<platform>/`,
 /// beside the default engine's `NODE_RELEASE_TAG` folder and never the same.
@@ -13393,6 +13435,10 @@ mod tests {
             // carries is still 228000, and the pin stays on 219000 for the
             // same reasons as on 0.34.12.
             "v0.34.16" => 219_000,
+            // Adds no base: chainparams.cpp at 6a971bc6 is byte-identical to
+            // 074dac16 (`git diff 074dac16 6a971bc6 -- src/kernel/` is empty).
+            // The newest base is still 228000, and the pin stays on 219000.
+            "v0.34.18" => 219_000,
             other => panic!(
                 "no record of the assumeutxo bases {other} carries: read `git show \
                  {other}:src/kernel/chainparams.cpp` (m_assumeutxo_data), add its row \
@@ -18399,8 +18445,9 @@ mod swarm_pin_tests {
         NODE_RELEASE_TAG, SWARM_ENGINE_PIN, SWARM_ENGINE_RELEASE,
     };
 
-    /// The published archive, as the planning session published it on
-    /// 2026-11-25 (release `engine-modelnet-v0.34.16`, id 458120480). If the
+    /// The archive this build fetches: run 50551487372's, for release
+    /// `engine-modelnet-v0.34.18` (2026-12-20; the 0.34.16 one was release id
+    /// 458120480). The release is published with the app, by the owner. If the
     /// pin file moves, this moves with it, on purpose: a second place that has
     /// to be changed by hand is what makes a pin change a decision.
     #[test]
@@ -18411,15 +18458,15 @@ mod swarm_pin_tests {
         assert_eq!(
             pin.url,
             "https://github.com/MendeMatthias/EasyBTX-releases/releases/download/\
-             engine-modelnet-v0.34.16/easynode-engine-linux-x86_64-modelnet-v0.34.16-074dac16.tar.gz"
+             engine-modelnet-v0.34.18/easynode-engine-linux-x86_64-modelnet-v0.34.18-6a971bc6.tar.gz"
         );
         assert_eq!(
             pin.sha256,
-            "4eeec1b9caa9d4c45b632154ec6cbda62b18349a9a13981bd95472afdaee3be2"
+            "9d170aa21afb9e0c55dcb4151a900178332f81ce50f4ae335f0de12fd4bfe08c"
         );
-        assert_eq!(pin.archive_bytes, 489_914_145);
-        assert_eq!(pin.unpacked_bytes, 828_804_903);
-        assert_eq!(pin.files, 779);
+        assert_eq!(pin.archive_bytes, 490_809_277);
+        assert_eq!(pin.unpacked_bytes, 832_151_282);
+        assert_eq!(pin.files, 793);
         // The release names the version the pin is for.
         assert!(SWARM_ENGINE_RELEASE.ends_with(&format!("engine-modelnet-{NODE_RELEASE_TAG}")));
     }
@@ -18449,7 +18496,7 @@ mod swarm_pin_tests {
         }
         let bad = [
             (
-                "MODELNET_ENGINE_ARCHIVE_SHA256=\"4eeec1b9",
+                "MODELNET_ENGINE_ARCHIVE_SHA256=\"9d170aa2",
                 "MODELNET_ENGINE_ARCHIVE_SHA256=\"zzzzc1b9",
             ),
             (
@@ -18457,11 +18504,11 @@ mod swarm_pin_tests {
                 "MODELNET_ENGINE_ARCHIVE=\"../easynode",
             ),
             (
-                "MODELNET_ENGINE_ARCHIVE_SIZE=\"489914145\"",
+                "MODELNET_ENGINE_ARCHIVE_SIZE=\"490809277\"",
                 "MODELNET_ENGINE_ARCHIVE_SIZE=\"0\"",
             ),
             (
-                "MODELNET_ENGINE_FILE_COUNT=\"779\"",
+                "MODELNET_ENGINE_FILE_COUNT=\"793\"",
                 "MODELNET_ENGINE_FILE_COUNT=\"many\"",
             ),
         ];

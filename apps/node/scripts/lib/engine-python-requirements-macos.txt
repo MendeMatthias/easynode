@@ -9,9 +9,10 @@
 # scripts/release/bundle_macos_python_runtime.py. These bytes ship to users, so
 # every file is pinned by hash and nothing is built from source.
 #
-# Hashes are the sha256 PyPI publishes for each file, read on 2026-12-05:
+# Hashes are the sha256 PyPI publishes for each file, read on 2026-12-05 (cryptography moved on 2026-12-20):
 #
-#   cryptography-46.0.4-cp311-abi3-macosx_10_9_universal2.whl
+#   cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl
+#       (51.0.1 publishes no universal2 wheel; arm64 is what the engine is.)
 #       The same version as Linux and Windows, and for the same reason: it is
 #       the one upstream tested the worker with
 #       (contrib/swapnet/requirements-tested-runtime.txt). The workflow refuses
@@ -25,8 +26,8 @@
 #       the build machine and is NOT bundled. Same file as on Linux.
 #
 # To move one: take the new file's sha256 from https://pypi.org/pypi/<name>/<version>/json.
-cryptography==46.0.4 \
-    --hash=sha256:281526e865ed4166009e235afadf3a4c4cba6056f99336a99efba65336fd5485
+cryptography==51.0.1 \
+    --hash=sha256:bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2
 cffi==2.1.1 \
     --hash=sha256:661c298b4821edebead0c91edd2b00374d67ad7c5a1f7a91d4442633b79d6a72
 pycparser==3.12 \
