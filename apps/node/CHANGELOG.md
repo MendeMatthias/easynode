@@ -8,6 +8,12 @@ root).
 
 ## [Unreleased]
 
+- **Engine BTX v0.34.18** (`6a971bc6`, upstream's final, GitHub "Latest"),
+  on Linux, Windows and the Mac source build, and the ModelNet engine for the
+  swarm switch. No consensus change for a node at the tip; the trusted mirror
+  no longer counts an attestation request for a block still being checked as
+  a strike, and no longer bans an honest attestor on its netgroup budget.
+  SwapNet stays off unless switched on in Settings.
 - **A witness may trail its peers by a few blocks and still say "unspent"**
   (`btx-witness --max-blocks-behind <n>`, 0 to 12, default 3; the app uses 3).
   0.9.2 allowed one block, and witness-1, whose node trails its peers by 2 to

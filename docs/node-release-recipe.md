@@ -354,6 +354,65 @@ and `git fetch` does not correct a tag it already has. So:
   their co-signing steps against a 0.34.16 btxd.
 * Not fixed: btxchain/btx#280, so `btx_core::twin_freeze` stays.
 
+### 2026-12-20: v0.34.18, pinned by commit again
+
+The pin is **`v0.34.18` = `6a971bc6190155bb3204bcf7fdac9389916c31a4`**, GitHub
+"Latest" since 2026-12-15. The tag moved once, from `12d49e6a`, before upstream
+called it final, so this engine too is resolved by SHA everywhere.
+`release-0.34.19` (btxchain/btx#1492) is in review and is not a release.
+
+* **What changed for consensus since 0.34.16:** one commit, `32fe4143` (the
+  unshield-velocity rule is relaxed, so a sync from genesis no longer stops at
+  126,979). A 0.34.16 node at the tip does not fork from a 0.34.18 one.
+  `src/kernel/chainparams.cpp` is byte-identical between `074dac16` and
+  `6a971bc6`: no new assumeutxo base (`snapshot_spec()` stays on 219000),
+  `PROTOCOL_VERSION` 800002, and `nMLDSADisableHeight` is INT32_MAX on every
+  network, so `getblockchaininfo.pq_signing.mldsa_disable_height` is absent.
+* **SwapNet defaults to on upstream** (`-swapnet` default 1, and a failed start
+  is an InitError naming `-swapnet=0`). easyNode keeps passing `-swapnet=0`
+  unless the owner switches SwapNet on in Settings; then it passes
+  `-swapnet=1 -swapnetwallet=<the app's wallet>` and, only near an ML-DSA
+  switch-off height, `-swapnetmode=recovery` (a flag 0.34.17 added).
+  `-autoupdate=0` is unchanged.
+* **The SwapNet worker's Python now wants `cryptography` 51.0.1**, the version
+  upstream tests (cffi 2.1.1, pycparser 3.12 unchanged). 51.0.1 ships no
+  universal2 wheel, so the Mac list pins the `macosx_11_0_arm64` one.
+* **Windows SwapNet and an elevated token.** SwapNet's vault check compares
+  each file's owner with the token's user. Under an elevated token Windows
+  makes new files owned by Administrators, so `-swapnet=1` stops with
+  `VAULT_PERMISSIONS`. GitHub's Windows runner is elevated, so the smoke in
+  `btxd-windows.yml` now expects exactly that line there (and no "Python
+  initialization failed"), which still proves the embedded runtime loaded. On
+  the project PC, unelevated, the same btxd.exe logged `SwapNet: embedded
+  runtime started` and wrote `vault.key` owned by the user. An app started
+  "as administrator" would hit the elevated case; the app is built to run the
+  node without SwapNet then and say why (PR 268), which has not yet been
+  tried on Windows.
+* **Upstream now publishes a macOS arm64 archive** (`bb252e23…`, 39,148,227
+  bytes). `stage-node-pkg.sh` (the contributor path) downloads it; the release
+  path stays our source build (`btxd-macos.yml` + `stage-node-pkg-mac-source.sh`),
+  which run 50551491035 built green.
+* **Trusted mirror fixes upstream asks signers to take first:** attestation
+  requests for a block still validating are no longer strikes, the
+  per-netgroup budget no longer bans an honest attestor, and a `HAVE_DATA`
+  index without a file position no longer aborts a trusted-mode restart.
+  Upstream's order is the signer first, then clear stale bans by hand
+  (`listbanned`, upstream `doc/attestation-refusal-recovery.md`).
+* **Builds pinned:** Linux run 50551485406 (`btxd-linux-6a971bc6…`, SMOKE
+  PASSED, model network OFF), Windows run 50553628599
+  (`btxd-windows-6a971bc6…`, `PROVEN_BTXD_VERSION` and `PROVEN_BTXD_TAG` both
+  `v0.34.18`), ModelNet Linux run 50551487372
+  (`engine-modelnet-linux.pin`; release `engine-modelnet-v0.34.18` and its
+  `.sig` are published with the app, not before).
+* **Guards:** `check-engine-tag.sh` source checks and
+  `check-engine-fleet-ready.sh` pass on `6a971bc6`. The regtest rehearsal
+  stops at the co-signing step, as it has since 0.34.16 (see that section).
+* **Canary:** a copy of the 3060's live datadir, taken with btxd stopped,
+  ran the 0.34.18 Linux engine as a trusted mirror of the 3060 signer.
+  Copying a datadir needs the LevelDB `*.log` files inside `blocks/index` and
+  `chainstate`: a copy that skipped every `*.log` was refused with "Error
+  initializing block database" by 0.34.16 and 0.34.18 alike.
+
 ### The fork check: necessary, never sufficient
 
 `consensus.nMatMulStallRecoveryHeight = 199'299` is an ASERT re-anchor at a
