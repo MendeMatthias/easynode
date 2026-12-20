@@ -352,6 +352,14 @@ and `git fetch` does not correct a tag it already has. So:
   has the detail beside the pin, `NEXT-SESSION.md` the open work. Expect
   `confirmed_snapshot_regtest` and `snapshot_network_regtest` to stop at
   their co-signing steps against a 0.34.16 btxd.
+  *Since 2026-12-20 they no longer do:* both rehearsals now co-sign where the
+  engine still signs, on a confirmer whose own tip is the producer's block
+  100, and make the dissent's signatures in the test with its regtest keys.
+  They also check that the engine refuses what it no longer signs (a dissent,
+  a statement below its tip) and, in `snapshot_network_regtest`, that the
+  app's confirmer stands down. Both passed against 0.34.16 and 0.34.18, so
+  `ENGINE_TAG_GUARD_REGTEST=1` can run green again. The app's confirmer is
+  unchanged.
 * Not fixed: btxchain/btx#280, so `btx_core::twin_freeze` stays.
 
 ### 2026-12-20: v0.34.18, pinned by commit again
