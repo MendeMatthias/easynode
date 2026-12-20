@@ -9147,7 +9147,7 @@ const SWARM_ENGINE_PIN: &str = include_str!("../../engine-modelnet-linux.pin");
 /// move together. Its signature is at the same address plus `.sig`, made with
 /// the app's update key.
 const SWARM_ENGINE_RELEASE: &str =
-    "https://github.com/MendeMatthias/EasyBTX-releases/releases/download/engine-modelnet-v0.34.16";
+    "https://github.com/MendeMatthias/EasyBTX-releases/releases/download/engine-modelnet-v0.34.18";
 
 /// The folder key of the swarm engine: `~/.local/btx/<this>/<platform>/`,
 /// beside the default engine's `NODE_RELEASE_TAG` folder and never the same.
@@ -18445,8 +18445,9 @@ mod swarm_pin_tests {
         NODE_RELEASE_TAG, SWARM_ENGINE_PIN, SWARM_ENGINE_RELEASE,
     };
 
-    /// The published archive, as the planning session published it on
-    /// 2026-11-25 (release `engine-modelnet-v0.34.16`, id 458120480). If the
+    /// The archive this build fetches: run 50551487372's, for release
+    /// `engine-modelnet-v0.34.18` (2026-12-20; the 0.34.16 one was release id
+    /// 458120480). The release is published with the app, by the owner. If the
     /// pin file moves, this moves with it, on purpose: a second place that has
     /// to be changed by hand is what makes a pin change a decision.
     #[test]
@@ -18457,15 +18458,15 @@ mod swarm_pin_tests {
         assert_eq!(
             pin.url,
             "https://github.com/MendeMatthias/EasyBTX-releases/releases/download/\
-             engine-modelnet-v0.34.16/easynode-engine-linux-x86_64-modelnet-v0.34.16-074dac16.tar.gz"
+             engine-modelnet-v0.34.18/easynode-engine-linux-x86_64-modelnet-v0.34.18-6a971bc6.tar.gz"
         );
         assert_eq!(
             pin.sha256,
-            "4eeec1b9caa9d4c45b632154ec6cbda62b18349a9a13981bd95472afdaee3be2"
+            "9d170aa21afb9e0c55dcb4151a900178332f81ce50f4ae335f0de12fd4bfe08c"
         );
-        assert_eq!(pin.archive_bytes, 489_914_145);
-        assert_eq!(pin.unpacked_bytes, 828_804_903);
-        assert_eq!(pin.files, 779);
+        assert_eq!(pin.archive_bytes, 490_809_277);
+        assert_eq!(pin.unpacked_bytes, 832_151_282);
+        assert_eq!(pin.files, 793);
         // The release names the version the pin is for.
         assert!(SWARM_ENGINE_RELEASE.ends_with(&format!("engine-modelnet-{NODE_RELEASE_TAG}")));
     }
@@ -18495,7 +18496,7 @@ mod swarm_pin_tests {
         }
         let bad = [
             (
-                "MODELNET_ENGINE_ARCHIVE_SHA256=\"4eeec1b9",
+                "MODELNET_ENGINE_ARCHIVE_SHA256=\"9d170aa2",
                 "MODELNET_ENGINE_ARCHIVE_SHA256=\"zzzzc1b9",
             ),
             (
@@ -18503,11 +18504,11 @@ mod swarm_pin_tests {
                 "MODELNET_ENGINE_ARCHIVE=\"../easynode",
             ),
             (
-                "MODELNET_ENGINE_ARCHIVE_SIZE=\"489914145\"",
+                "MODELNET_ENGINE_ARCHIVE_SIZE=\"490809277\"",
                 "MODELNET_ENGINE_ARCHIVE_SIZE=\"0\"",
             ),
             (
-                "MODELNET_ENGINE_FILE_COUNT=\"779\"",
+                "MODELNET_ENGINE_FILE_COUNT=\"793\"",
                 "MODELNET_ENGINE_FILE_COUNT=\"many\"",
             ),
         ];
