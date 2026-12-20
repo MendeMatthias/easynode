@@ -278,7 +278,9 @@ dissent from a wrong statement any more.** On the 3060 it has never signed anyth
 carries its own operator's signature already. The decision owed: retire the
 confirmer and the dissent, or give them a form that works at the tip. `confirmed_snapshot_regtest` and
 `snapshot_network_regtest` fail at their co-signing steps against 0.34.16
-until that is settled.
+until that is settled. (2026-12-20, PR 270: both rehearsals now co-sign at the
+confirmer's own matching tip and build the dissent's signatures without the
+engine, and pass on 0.34.16 and 0.34.18. The decision above is still owed.)
 
 ## Update 2026-10-18: Jarek confirms snapshots
 
@@ -539,8 +541,10 @@ preview:states`, then `http://localhost:1440/preview/index.html`.
    statement 144 blocks deep that it checked against its diary, relying on
    the RPC signing blindly (its header says so), so under #225 every
    co-signature and every dissent is refused. `confirmed_snapshot_regtest`
-   already catches this: its confirmer co-signs block 100 from a node with
-   no blocks. Run it against any new engine before bumping.
+   caught this: its confirmer co-signed block 100 from a node with no
+   blocks. Since PR 270 (2026-12-20) the confirmer follows the producer to
+   block 100 first, and a tripwire asserts the engine still refuses a
+   dissent at its own tip. Run it against any new engine before bumping.
    The way that still works under #225: two operators agree by each
    PRODUCING the statement at the same grid height (the snapshot keeper
    exports at every multiple of 100 when its tip reaches it, and the website

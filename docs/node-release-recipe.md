@@ -420,8 +420,8 @@ called it final, so this engine too is resolved by SHA everywhere.
   (`engine-modelnet-linux.pin`; release `engine-modelnet-v0.34.18` and its
   `.sig` are published with the app, not before).
 * **Guards:** `check-engine-tag.sh` source checks and
-  `check-engine-fleet-ready.sh` pass on `6a971bc6`. The regtest rehearsal
-  stops at the co-signing step, as it has since 0.34.16 (see that section).
+  `check-engine-fleet-ready.sh` pass on `6a971bc6`, and so does the regtest
+  rehearsal (`ENGINE_TAG_GUARD_REGTEST=1`, 5 of 5) since PR 270 fixed it.
 * **Canary:** a copy of the 3060's live datadir, taken with btxd stopped,
   ran the 0.34.18 Linux engine as a trusted mirror of the 3060 signer for
   33 minutes (2026-12-19 23:50 to 2026-12-20 00:24 UTC, 311,841 to 311,857):
