@@ -17,28 +17,56 @@
 //! keys are made fresh for each run and never written outside the scratch
 //! folders. Regtest's ExactReplay starts at 101, so the chain stops at 100,
 //! which is on the grid (`confirmed_snapshot::SNAPSHOT_GRID`).
+//!
+//! From engine 0.34.16 (upstream #225) `signutxosnapshotmanifest` rebuilds
+//! the statement from the signing node's own active chain and signs only an
+//! exact match, file size and hash included. So the confirmer here first
+//! follows the producer's chain to the same block 100 and co-signs there,
+//! and the dissent, whose file fields are zero and so can never match, is
+//! signed with the two keys in the test rather than by the engine.
 
 use btx_core::attested_snapshot::{PairKind, ReadyPair};
 use btx_core::confirmed_load::{self, CliRunner, Holds, LoadError};
 use btx_core::confirmed_snapshot as cs;
 use btx_core::known_invalid::HeldBranch;
 use btx_core::rpc::{Rpc, RpcClient};
+use btx_core::snapshot_confirmer as confirmer;
 use btx_core::snapshot_start::{self, StartRecord, StartSource};
 use k256::ecdsa::signature::hazmat::PrehashSigner;
+use k256::ecdsa::SigningKey;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// A fresh key: (regtest WIF, compressed public key hex).
-fn regtest_key() -> (String, String) {
+/// A fresh key: (regtest WIF, compressed public key hex, the key itself).
+fn regtest_key() -> (String, String, SigningKey) {
     let sk = k256::SecretKey::random(&mut rand_core::OsRng);
     let mut payload = vec![0xef];
     payload.extend_from_slice(&sk.to_bytes());
     payload.push(0x01);
     let wif = bs58::encode(payload).with_check().into_string();
     let pubkey = sk.public_key().to_encoded_point(true);
-    (wif, btx_core::operators::hex(pubkey.as_bytes()))
+    (
+        wif,
+        btx_core::operators::hex(pubkey.as_bytes()),
+        SigningKey::from(sk),
+    )
+}
+
+/// `key`'s signature over `st`, made as the engine makes one (and
+/// `fake_node` after it): ECDSA over the statement hash, DER, low S.
+fn sign(key: &SigningKey, st: &cs::Statement) -> cs::Signed {
+    let sig: k256::ecdsa::Signature = key.sign_prehash(&st.hash().0).unwrap();
+    cs::Signed {
+        key: key
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap(),
+        der: sig.to_der().as_bytes().to_vec(),
+    }
 }
 
 /// One regtest btxd in its own folder, killed and reaped on drop.
@@ -223,6 +251,49 @@ async fn feed_headers(mirror: &RpcClient, producer: &Node) {
     panic!("the mirror never heard the producer's headers");
 }
 
+/// A validating node follows the producer until its own tip is the
+/// producer's block 100, `base`, as a confirmer on the producer's chain is
+/// when it signs. Block 100 may wait for the node's next start, as the
+/// producer's own did, so a node that has every header but not that block
+/// is restarted once.
+async fn follow(
+    node: &mut Node,
+    rpc: RpcClient,
+    node_args: &[String],
+    producer: &Node,
+    base: &str,
+) -> RpcClient {
+    let mut rpc = rpc;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            node.stop(&rpc).await;
+            rpc = node.start(node_args).await.unwrap();
+        }
+        call(
+            &rpc,
+            "addnode",
+            json!([format!("127.0.0.1:{}", producer.p2p_port), "onetry"]),
+        )
+        .await;
+        let mut info = Value::Null;
+        for _ in 0..60 {
+            if call(&rpc, "getbestblockhash", json!([])).await == json!(base) {
+                return rpc;
+            }
+            info = call(&rpc, "getblockchaininfo", json!([])).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        eprintln!(
+            "[rehearsal] the confirmer is not on {base} yet (attempt {attempt}): blocks {}, headers {}",
+            info["blocks"], info["headers"]
+        );
+    }
+    panic!(
+        "the confirmer never reached the producer's block 100:\n{}",
+        node.log_tail()
+    );
+}
+
 fn snapshot_base(chainstates: &Value) -> Option<String> {
     chainstates["chainstates"]
         .as_array()?
@@ -270,8 +341,8 @@ async fn a_two_operator_snapshot_loads_on_a_mirror_and_a_validating_node_restart
     };
     let cli = cli_path(&btxd);
     let root = tempfile::tempdir().unwrap();
-    let (p_wif, p_pub) = regtest_key();
-    let (c_wif, c_pub) = regtest_key();
+    let (p_wif, p_pub, p_key) = regtest_key();
+    let (c_wif, c_pub, c_key) = regtest_key();
     let env = format!("producer={p_pub};confirmer={c_pub}");
     let pins = [p_pub.as_str()];
 
@@ -304,31 +375,56 @@ async fn a_two_operator_snapshot_loads_on_a_mirror_and_a_validating_node_restart
         cs::REGTEST_SHIELDED_COMMITMENT
     );
 
-    // The confirmer co-signs a copy with C.
+    // The confirmer, a validating node with key C, follows the producer's
+    // chain to the same block 100 and co-signs a copy there. From 0.34.16
+    // the engine signs only a statement equal to its own export of its
+    // active chain, so this is the one place a confirmer can.
     let mut c = Node::new(&btxd, root.path().join("c"), 29472);
     std::fs::write(c.net().join("signer.wif"), format!("{c_wif}\n")).unwrap();
-    let rc = c.start(&signer_args(&c_pub)).await.unwrap();
+    let c_args = signer_args(&c_pub);
+    let rc = c.start(&c_args).await.unwrap();
+    let rc = follow(&mut c, rc, &c_args, &a, &base).await;
     std::fs::write(c.net().join("work.manifest"), &produced).unwrap();
     call(&rc, "signutxosnapshotmanifest", json!(["work.manifest"])).await;
     let cosigned = std::fs::read(c.net().join("work.manifest")).unwrap();
 
     // A dissent (section 6a): the producer's chain facts, all four file
-    // fields zero. Both nodes sign it with signutxosnapshotmanifest, which
-    // checks the chain id and replay context and never the file fields.
+    // fields zero. Up to 0.34.15 the engine signed it (it checked the chain
+    // id and replay context and never the file fields); from 0.34.16 no
+    // engine can, at any tip, because its own export never has a zero file.
+    // So its two signatures are made here with P and C, and the engine's
+    // refusal is the tripwire for that rule changing.
+    let dissent_st = produced_st.chain_facts().dissent();
     let unsigned = cs::Manifest {
-        statement: produced_st.chain_facts().dissent(),
+        statement: dissent_st.clone(),
         signatures: vec![],
     }
     .to_bytes();
-    std::fs::write(a.net().join("dissent.manifest"), &unsigned).unwrap();
-    call(&ra, "signutxosnapshotmanifest", json!(["dissent.manifest"])).await;
-    std::fs::copy(
-        a.net().join("dissent.manifest"),
-        c.net().join("dissent.manifest"),
-    )
-    .unwrap();
-    call(&rc, "signutxosnapshotmanifest", json!(["dissent.manifest"])).await;
-    let dissent = std::fs::read(c.net().join("dissent.manifest")).unwrap();
+    let version = confirmer::engine_version(&rc).await;
+    if version >= Some(confirmer::SIGNS_ONLY_AT_TIP_FROM) {
+        std::fs::write(c.net().join("dissent.manifest"), &unsigned).unwrap();
+        let refused = rc
+            .call("signutxosnapshotmanifest", json!(["dissent.manifest"]))
+            .await;
+        let Err(e) = refused else {
+            panic!("engine {version:?} signed a dissent at its own tip: {refused:?}");
+        };
+        assert!(
+            e.to_string()
+                .contains("do not match this node's active-chain statement"),
+            "{e}"
+        );
+        assert_eq!(
+            std::fs::read(c.net().join("dissent.manifest")).unwrap(),
+            unsigned,
+            "the refused file is unchanged"
+        );
+    }
+    let dissent = cs::Manifest {
+        statement: dissent_st.clone(),
+        signatures: vec![sign(&p_key, &dissent_st), sign(&c_key, &dissent_st)],
+    }
+    .to_bytes();
     c.stop(&rc).await;
     let m = cs::parse(&cosigned).unwrap();
     assert_eq!(m.signatures.len(), 2);
@@ -432,26 +528,14 @@ async fn a_two_operator_snapshot_loads_on_a_mirror_and_a_validating_node_restart
 
     // 4. Two operators, neither with a key the mirror pins: C's signature
     //    and one by a third key made here.
-    let third = k256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
-    let third_pub: [u8; 33] = third
-        .verifying_key()
-        .to_encoded_point(true)
-        .as_bytes()
-        .try_into()
-        .unwrap();
+    let third = SigningKey::random(&mut rand_core::OsRng);
     let cm = cs::parse(&cosigned).unwrap();
-    let third_sig: k256::ecdsa::Signature = third.sign_prehash(&cm.statement.hash().0).unwrap();
+    let third_sig = sign(&third, &cm.statement);
+    let env3 = format!("{env};third={}", btx_core::operators::hex(&third_sig.key));
     let unpinned = cs::Manifest {
         statement: cm.statement.clone(),
-        signatures: vec![
-            cm.signatures[1].clone(),
-            cs::Signed {
-                key: third_pub,
-                der: third_sig.to_der().as_bytes().to_vec(),
-            },
-        ],
+        signatures: vec![cm.signatures[1].clone(), third_sig],
     };
-    let env3 = format!("{env};third={}", btx_core::operators::hex(&third_pub));
     // Both signatures verify and name two operators under the list the load
     // reads, so the missing pin is the only thing wrong with it.
     let list3 = btx_core::operators::parse_env_list(&env3).unwrap();

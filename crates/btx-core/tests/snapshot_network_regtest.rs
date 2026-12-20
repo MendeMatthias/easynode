@@ -38,8 +38,11 @@
 //! 1. P mines to 100 (its own block 100 connects after a restart), records
 //!    its diary and exports on the grid through the keeper's own
 //!    `export_on_grid` with `ProducerChecks`, i.e. `dumptxoutsetattested`.
-//!    C syncs from P and records its diary at 100: the same block. D mines
-//!    its own 100 and records it: another block.
+//!    C syncs from P and records its diary at 100: the same block. While its
+//!    tip is that block, C co-signs a statement-only copy of P's statement
+//!    with the real `signutxosnapshotmanifest`, and the engine refuses to
+//!    sign the same manifest twice, as `fake_node` assumes. D mines its own
+//!    100 and records it: another block.
 //! 2. All three record again at 200. At 200 the export is 101 deep:
 //!    `mature` keeps it waiting and C's check says `TooShallow`.
 //! 3. At 243 the base is exactly 144 deep. `mature` re-verifies, runs
@@ -56,8 +59,15 @@
 //!    real engine signs, and never signs P's statement. With no website the
 //!    send fails after the signing (`Verdict::Failed`), so the signed bytes
 //!    are read back from the confirmer's log, where they wait unsent.
-//! 6. The real engine refuses to sign a manifest it signed already, as
-//!    `fake_node` assumes.
+//!    That is engine 0.34.15 and older. From 0.34.16 (upstream #225) the
+//!    engine signs only a statement equal to its own export at its own tip,
+//!    so the app's confirmer stands down (`why_not_on_engine`) and step 5
+//!    is instead: both rounds stop with `NoRound::Engine` before the website
+//!    or the engine is asked anything; the engine, asked anyway, refuses P's
+//!    statement 143 blocks below C's tip and D's dissent at D's tip; D's
+//!    dissent is built from its diary with the confirmer's own `dissent_for`
+//!    and signed with D's key in the test; C's signature is the one from
+//!    step 1.
 //!
 //! WITH A WEBSITE. `EASYNODE_SNAPSHOT_SITE=http://127.0.0.1:<port>` names a
 //! running stand-in (the website plan's `site/scripts/
@@ -66,6 +76,9 @@
 //! step 5 goes through the website instead: a file with one bit flipped is
 //! refused, P's pair is sent with `submit`, `latest` stays 404 at one
 //! operator, C's round co-signs and `latest` names 100, D's round dissents.
+//! From 0.34.16 the rounds stand down, and C's signature from step 1 and
+//! D's dissent signed in the test are posted as the confirmer would post
+//! them.
 //! Only `http://127.0.0.1:` is taken; anything else fails the test rather
 //! than reach a real website.
 
@@ -76,11 +89,15 @@ use btx_core::known_invalid::HeldBranch;
 use btx_core::operators::{self, Chain};
 use btx_core::role::ValidationMode;
 use btx_core::rpc::{Rpc, RpcClient};
-use btx_core::snapshot_confirmer::{self as confirmer, Confirmer, LogKind, Verdict, WORK_DIR};
+use btx_core::snapshot_confirmer::{
+    self as confirmer, Confirmer, LogKind, NoRound, Verdict, WORK_DIR,
+};
 use btx_core::snapshot_producer::{self as producer, ProducerChecks};
 use btx_core::snapshot_serve::{self as serve, MatureEvent};
 use btx_core::snapshot_site::{self as site, PendingStatement, Site, SiteError};
 use btx_core::statement_check::{check_against_node, Field, Mismatch, Next, DEPTH};
+use k256::ecdsa::signature::hazmat::PrehashSigner;
+use k256::ecdsa::SigningKey;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -102,6 +119,52 @@ fn test_key(seed: u8) -> (String, String, [u8; 33]) {
     let point = sk.public_key().to_encoded_point(true);
     let key: [u8; 33] = point.as_bytes().try_into().unwrap();
     (wif, operators::hex(&key), key)
+}
+
+/// `test_key(seed)`'s signature over `st`, made as the engine makes one (and
+/// `fake_node` after it): ECDSA over the statement hash, DER, low S. For
+/// what no engine from 0.34.16 signs: a dissent.
+fn sign(seed: u8, st: &cs::Statement) -> cs::Signed {
+    let key = SigningKey::from_slice(&[seed; 32]).unwrap();
+    let sig: k256::ecdsa::Signature = key.sign_prehash(&st.hash().0).unwrap();
+    cs::Signed {
+        key: test_key(seed).2,
+        der: sig.to_der().as_bytes().to_vec(),
+    }
+}
+
+/// How an engine from 0.34.16 refuses a statement that is not its own
+/// export at its own tip (measured on 0.34.16 and 0.34.18).
+const NO_MATCH: &str = "do not match this node's active-chain statement";
+
+/// Whether a confirmer's round stopped because its engine signs only at its
+/// own tip.
+fn stands_down(r: &Result<Vec<Verdict>, NoRound>) -> bool {
+    matches!(r, Err(NoRound::Engine(w)) if *w == confirmer::ENGINE_SIGNS_ONLY_AT_TIP)
+}
+
+/// Ask `rpc`'s engine to sign a statement-only copy of `st` at `path`, as
+/// `sign_copy` would, expecting a refusal; the file must be left as it was.
+async fn refused_to_sign(rpc: &RpcClient, path: &Path, st: &cs::Statement) -> String {
+    let bare = cs::Manifest {
+        statement: st.clone(),
+        signatures: vec![],
+    }
+    .to_bytes();
+    std::fs::write(path, &bare).unwrap();
+    let answer = rpc
+        .call("signutxosnapshotmanifest", json!([path.to_string_lossy()]))
+        .await;
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        bare,
+        "the refused file is unchanged"
+    );
+    std::fs::remove_file(path).unwrap();
+    match answer {
+        Err(e) => e.to_string(),
+        Ok(v) => panic!("the engine signed: {v}"),
+    }
 }
 
 /// One regtest btxd in its own folder, off the GPU, killed and reaped on
@@ -480,6 +543,59 @@ async fn producer_and_confirmers_on_regtest() {
         }
     );
 
+    // C co-signs P's statement while its own tip is P's block 100: from
+    // 0.34.16 the engine signs only a statement equal to its own export of
+    // its active chain, so a confirmer's tip is the one place it can. A
+    // statement-only copy, as the confirmer's `sign_copy` makes it.
+    let manifest = std::fs::read(p.snapshots().join(serve::manifest_file_name(GRID))).unwrap();
+    let st = cs::parse(&manifest).unwrap().statement;
+    let at_tip = c.net().join("at-tip.manifest");
+    std::fs::write(
+        &at_tip,
+        cs::Manifest {
+            statement: st.clone(),
+            signatures: vec![],
+        }
+        .to_bytes(),
+    )
+    .unwrap();
+    call(
+        &rc,
+        "signutxosnapshotmanifest",
+        json!([at_tip.to_string_lossy()]),
+    )
+    .await;
+    let c_signed_bytes = std::fs::read(&at_tip).unwrap();
+    let c_signed = cs::parse(&c_signed_bytes).unwrap();
+    assert_eq!(c_signed.statement, st);
+    assert_eq!(c_signed.signatures.len(), 1);
+    assert_eq!(c_signed.signatures[0].key, c_key);
+    assert!(cs::signature_is_valid(
+        &st.hash(),
+        &c_key,
+        &c_signed.signatures[0].der
+    ));
+    // The real engine will not sign the same manifest twice.
+    let twice = rc
+        .call(
+            "signutxosnapshotmanifest",
+            json!([at_tip.to_string_lossy()]),
+        )
+        .await;
+    eprintln!("[rehearsal] signing a manifest C signed already: {twice:?}");
+    assert!(
+        twice
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("already signed")),
+        "{twice:?}"
+    );
+    assert_eq!(
+        std::fs::read(&at_tip).unwrap(),
+        c_signed_bytes,
+        "the refused file is unchanged"
+    );
+    std::fs::remove_file(&at_tip).unwrap();
+
     let rd = d.start().await;
     let rd = mine_first_100(&mut d, rd).await;
     let d_100 = record(&rd, &d).await;
@@ -523,8 +639,11 @@ async fn producer_and_confirmers_on_regtest() {
             tip: 2 * GRID
         }]
     );
-    let manifest = std::fs::read(p.snapshots().join(serve::manifest_file_name(GRID))).unwrap();
-    let st = cs::parse(&manifest).unwrap().statement;
+    assert_eq!(
+        std::fs::read(p.snapshots().join(serve::manifest_file_name(GRID))).unwrap(),
+        manifest,
+        "the export C co-signed at 100"
+    );
     let rules = cs::ChainRules::for_statement(&st, Some(&env)).unwrap();
     let c_diary = diary::load(&c.net(), operators::REGTEST_GENESIS);
     let shallow = check_against_node(&rc, &st, &rules, &c_diary, &Holds::none()).await;
@@ -645,6 +764,29 @@ async fn producer_and_confirmers_on_regtest() {
     let (d_net, d_work) = (d.net(), d.snapshots().join(WORK_DIR));
     let statement_hash = st.hash().display_hex();
     let dat = p.snapshots().join(serve::snapshot_file_name(GRID));
+    let signs_only_at_tip =
+        confirmer::why_not_on_engine(confirmer::engine_version(&rc).await).is_some();
+    // From 0.34.16: D's dissent as its confirmer would build it, from its
+    // diary, signed with D's key here because no engine signs a zero file.
+    let d_dissent = signs_only_at_tip.then(|| {
+        let statement = confirmer::dissent_for(&d_100, &st, &rules).unwrap();
+        let signatures = vec![sign(3, &statement)];
+        cs::Manifest {
+            statement,
+            signatures,
+        }
+    });
+    if let Some(dissent) = &d_dissent {
+        // The engine, asked anyway, refuses both: P's statement is 143
+        // blocks below C's tip, and D's dissent has no file.
+        let e = refused_to_sign(&rc, &c.net().join("late.manifest"), &st).await;
+        eprintln!("[rehearsal] C asked to sign P's statement at its tip {DEEP}: {e}");
+        assert!(e.contains(NO_MATCH), "{e}");
+        let own = &dissent.statement;
+        let e = refused_to_sign(&rd, &d.net().join("dissent.manifest"), own).await;
+        eprintln!("[rehearsal] D asked to sign its dissent: {e}");
+        assert!(e.contains(NO_MATCH), "{e}");
+    }
 
     if let Some(web) = &web {
         // A file with one bit flipped is refused, and kept nowhere.
@@ -669,36 +811,116 @@ async fn producer_and_confirmers_on_regtest() {
                 .is_none(),
             "one operator: latest names nothing"
         );
-        let v = confirmer_at(&rc, &client, web, &c_net, &c_work, c_key, &env)
-            .round(Chain::Regtest)
-            .await
-            .unwrap();
-        assert!(
-            matches!(verdict_at(&v, GRID), Verdict::Signed { .. }),
-            "{v:?}"
+        if let Some(dissent) = &d_dissent {
+            for (rpc, net, work, key) in
+                [(&rc, &c_net, &c_work, c_key), (&rd, &d_net, &d_work, d_key)]
+            {
+                let r = confirmer_at(rpc, &client, web, net, work, key, &env)
+                    .round(Chain::Regtest)
+                    .await;
+                assert!(stands_down(&r), "{r:?}");
+            }
+            // C's signature from its tip, and D's dissent, posted as the
+            // confirmer posts a one-signature manifest.
+            let reply = site::post_statement(&client, web, &c_signed_bytes)
+                .await
+                .unwrap();
+            assert_eq!(reply.statement_hash, statement_hash);
+            let latest = site::get_latest(&client, web, Chain::Regtest)
+                .await
+                .unwrap();
+            eprintln!("[rehearsal] latest after C: {latest:?}");
+            assert!(latest.is_some(), "two operators: latest names 100");
+            let reply = site::post_statement(&client, web, &dissent.to_bytes())
+                .await
+                .unwrap();
+            assert_eq!(reply.statement_hash, dissent.statement.hash().display_hex());
+            eprintln!(
+                "[rehearsal] latest after D: {:?}",
+                site::get_latest(&client, web, Chain::Regtest).await
+            );
+        } else {
+            let v = confirmer_at(&rc, &client, web, &c_net, &c_work, c_key, &env)
+                .round(Chain::Regtest)
+                .await
+                .unwrap();
+            assert!(
+                matches!(verdict_at(&v, GRID), Verdict::Signed { .. }),
+                "{v:?}"
+            );
+            let latest = site::get_latest(&client, web, Chain::Regtest)
+                .await
+                .unwrap();
+            eprintln!("[rehearsal] latest after C: {latest:?}");
+            assert!(latest.is_some(), "two operators: latest names 100");
+            let v = confirmer_at(&rd, &client, web, &d_net, &d_work, d_key, &env)
+                .round(Chain::Regtest)
+                .await
+                .unwrap();
+            assert!(
+                v.iter()
+                    .any(|x| matches!(x, Verdict::Dissented { height, .. } if *height == GRID)),
+                "{v:?}"
+            );
+            let v = confirmer_at(&rc, &client, web, &c_net, &c_work, c_key, &env)
+                .round(Chain::Regtest)
+                .await
+                .unwrap();
+            assert!(v.iter().any(|x| matches!(x, Verdict::AlreadySigned { statement_hash: h, .. } if *h == statement_hash)), "{v:?}");
+            eprintln!(
+                "[rehearsal] latest after D: {:?}",
+                site::get_latest(&client, web, Chain::Regtest).await
+            );
+        }
+    } else if let Some(dissent) = &d_dissent {
+        let no_site = Site::parse(Some(NO_SITE)).unwrap();
+        // Both confirmers stand down before the website or the engine is
+        // asked anything, and write nothing down.
+        for (rpc, net, work, key) in [(&rc, &c_net, &c_work, c_key), (&rd, &d_net, &d_work, d_key)]
+        {
+            let r = confirmer_at(rpc, &client, &no_site, net, work, key, &env)
+                .round(Chain::Regtest)
+                .await;
+            assert!(stands_down(&r), "{r:?}");
+            assert!(confirmer::load_log(net).entries.is_empty());
+        }
+        // D's dissent is D's diary, and its one signature is D's.
+        assert!(cs::is_dissent(&dissent.statement));
+        assert_eq!(
+            (
+                dissent.statement.height() as u64,
+                dissent.statement.block_hash().display_hex(),
+                dissent.statement.hash_serialized().display_hex(),
+                dissent.statement.coins(),
+                dissent.statement.chain_tx()
+            ),
+            (
+                GRID,
+                d_100.block_hash.clone(),
+                d_100.hash_serialized.clone(),
+                d_100.coins,
+                d_100.chain_tx
+            ),
+            "the dissent is D's diary"
         );
-        let latest = site::get_latest(&client, web, Chain::Regtest)
-            .await
-            .unwrap();
-        eprintln!("[rehearsal] latest after C: {latest:?}");
-        assert!(latest.is_some(), "two operators: latest names 100");
-        let v = confirmer_at(&rd, &client, web, &d_net, &d_work, d_key, &env)
-            .round(Chain::Regtest)
-            .await
-            .unwrap();
-        assert!(
-            v.iter()
-                .any(|x| matches!(x, Verdict::Dissented { height, .. } if *height == GRID)),
-            "{v:?}"
-        );
-        let v = confirmer_at(&rc, &client, web, &c_net, &c_work, c_key, &env)
-            .round(Chain::Regtest)
-            .await
-            .unwrap();
-        assert!(v.iter().any(|x| matches!(x, Verdict::AlreadySigned { statement_hash: h, .. } if *h == statement_hash)), "{v:?}");
+        assert_eq!(dissent.signatures.len(), 1);
+        assert_eq!(dissent.signatures[0].key, d_key);
+        assert!(cs::signature_is_valid(
+            &dissent.statement.hash(),
+            &d_key,
+            &dissent.signatures[0].der
+        ));
+        // Listed, it is a dissent to C, which never signs one.
+        let d_listing = listed(&dissent.to_bytes(), &["confirmer2"]);
+        assert!(matches!(
+            confirmer_at(&rc, &client, &no_site, &c_net, &c_work, c_key, &env)
+                .confirm_one(&d_listing)
+                .await,
+            Verdict::ListedDissent { .. }
+        ));
         eprintln!(
-            "[rehearsal] latest after D: {:?}",
-            site::get_latest(&client, web, Chain::Regtest).await
+            "[rehearsal] D's dissent {} at 100, signed in the test",
+            dissent.statement.hash().display_hex()
         );
     } else {
         let no_site = Site::parse(Some(NO_SITE)).unwrap();
@@ -736,18 +958,6 @@ async fn producer_and_confirmers_on_regtest() {
                 .is_none(),
             "the copy is gone"
         );
-
-        // The real engine will not sign the same manifest twice.
-        let again = c.snapshots().join(WORK_DIR).join("again.manifest");
-        std::fs::write(&again, signed.to_bytes()).unwrap();
-        let twice = rc
-            .call("signutxosnapshotmanifest", json!([again.to_string_lossy()]))
-            .await;
-        eprintln!("[rehearsal] signing a manifest C signed already: {twice:?}");
-        assert!(twice.is_err(), "{twice:?}");
-        let after = cs::parse(&std::fs::read(&again).unwrap()).unwrap();
-        assert_eq!(after.signatures.len(), 1, "the refused file is unchanged");
-        std::fs::remove_file(&again).unwrap();
 
         // D dissents: the engine signs a manifest that carried no signature.
         let v = confirmer_at(&rd, &client, &no_site, &d_net, &d_work, d_key, &env)
