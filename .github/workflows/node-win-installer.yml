@@ -128,10 +128,10 @@ env:
   # All four pins move together. VERSION and TAG are equal: the binary reports
   # v0.34.16 and the install key is plain v0.34.16. TAG has to equal
   # NODE_RELEASE_TAG in commands.rs, which the guard below enforces.
-  PROVEN_BTXD_RUN_ID: "45516298111"
-  PROVEN_BTXD_ARTIFACT: "btxd-windows-074dac167c26c1e091198f691ed5727817dba88a"
-  PROVEN_BTXD_VERSION: "v0.34.16"
-  PROVEN_BTXD_TAG: "v0.34.16"
+  PROVEN_BTXD_RUN_ID: "50553628599"
+  PROVEN_BTXD_ARTIFACT: "btxd-windows-6a971bc6190155bb3204bcf7fdac9389916c31a4"
+  PROVEN_BTXD_VERSION: "v0.34.18"
+  PROVEN_BTXD_TAG: "v0.34.18"
 
 permissions:
   contents: read

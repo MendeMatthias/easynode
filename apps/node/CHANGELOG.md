@@ -8,6 +8,12 @@ root).
 
 ## [Unreleased]
 
+- **Engine BTX v0.34.18** (`6a971bc6`, upstream's final, GitHub "Latest"),
+  on Linux, Windows and the Mac source build, and the ModelNet engine for the
+  swarm switch. No consensus change for a node at the tip; the trusted mirror
+  no longer counts an attestation request for a block still being checked as
+  a strike, and no longer bans an honest attestor on its netgroup budget.
+  SwapNet stays off unless switched on in Settings.
 - **SwapNet's wallet is loaded again after the node restarts.** btxd does
   not reload a wallet by itself, so with SwapNet switched on it ran unbound
   ("Bound wallet is not loaded") after every restart until the Wallet screen

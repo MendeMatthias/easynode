@@ -31,7 +31,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$APP_DIR/src-tauri/resources/node-pkg"
 
-VERSION="0.34.16"
+VERSION="0.34.18"
 # Refuse to stage a version the app will then refuse. See scripts/lib/engine-pin.sh.
 # shellcheck source=lib/engine-pin.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/engine-pin.sh"
@@ -45,23 +45,18 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/release-archive.sh"
 # the rc1 Mac btxd's own code signature is INVALID (macOS kills it with
 # SIGKILL until it is re-signed). Move this URL and the digest together.
 #
-# ⚠ v0.34.16 HAS NO macOS ARCHIVE. Upstream's release carries two Linux
-# archives and SHA256SUMS, nothing for arm64-apple-darwin (GitHub's asset
-# list, read 2026-11-25). The last macOS archive is v0.34.15's, and it must
-# not be staged for an app that pins v0.34.16: the app would refuse it at
-# first run, and node.rs passes this engine a flag (-swapnet=0) that 0.34.15
-# exits on. So both values are EMPTY for this engine and the download branch
-# below refuses in plain words. The Mac engine for v0.34.16 is a source build
-# (.github/workflows/btxd-macos.yml, stage-node-pkg-mac-source.sh).
-#
-# When upstream publishes a macOS archive again, set both together:
-#   TARBALL_URL="https://github.com/btxchain/btx/releases/download/v${VERSION}/btx-${VERSION}-arm64-apple-darwin.tar.gz"
-# and its sha256, compared with GitHub's asset digest. Upstream has
-# re-generated release assets in place before, and a silent swap must FAIL
+# v0.34.16 had no macOS archive, so its Mac engine was a source build
+# (.github/workflows/btxd-macos.yml, stage-node-pkg-mac-source.sh), and that is
+# still the RELEASE path: it is built and smoked by our own workflow with the
+# embedded Python we pin. v0.34.18 publishes a macOS arm64 archive again
+# (`btx-0.34.18-arm64-apple-darwin.tar.gz`, 39,148,227 bytes; the SHA256SUMS
+# line equals GitHub's asset digest, read 2026-12-20). It is pinned here so a
+# developer can stage upstream's own build and compare it with ours. Upstream
+# has re-generated release assets in place before, and a silent swap must FAIL
 # here, never ship unnoticed. It pins the bytes, not a signature.
 # 64 hex = sha256, 96 hex = sha384 (release_archive_verify takes either).
-TARBALL_URL=""
-TARBALL_SHA256=""
+TARBALL_URL="https://github.com/btxchain/btx/releases/download/v${VERSION}/btx-${VERSION}-arm64-apple-darwin.tar.gz"
+TARBALL_SHA256="bb252e23f6036134d260c2a3df68c97294245803fb572213770de20354d8ecaa"
 
 SRC="${EASYBTX_NODE_PKG_SRC:-}"
 if [[ -z "$SRC" && -x "$HOME/btx-node-research/btx-$VERSION/bin/btxd" ]]; then
