@@ -8,6 +8,11 @@ root).
 
 ## [Unreleased]
 
+- **A signer key pinned in an included file is not pinned twice.** When a
+  file faststart.conf includes already pins a signer key, the app no longer
+  passes that key to the node again at start. The node refuses to start on
+  a key pinned twice.
+
 ## [0.10.1] - 2026-12-21 · linux + windows (no mac build; the mac stays on the version it has)
 
 **One fix from the security audit (PR #275).** Nothing else changes: the
