@@ -289,8 +289,9 @@ pub fn launch_args(
 /// (swapnet/node.cpp:249-250 at 6a971bc6).
 pub const NO_PUBLISH_ARGS: &[&str] = &["-swapneturl=", "-swapnetendpoint="];
 
-/// SwapNet options btxd reads from a conf (faststart.conf, or the folder's
-/// btx_rw.conf, which it loads on every start) that this app does not
+/// SwapNet options btxd reads from a conf (faststart.conf, a file it names
+/// with `includeconf=`, or the folder's btx_rw.conf, which it loads on every
+/// start) that this app does not
 /// manage: owner rights for another RPC user, a mode the owner did not choose
 /// here, the directory switch and the private-service settings
 /// (swapnet/node.cpp:240-251 at 6a971bc6). While a conf sets one, SwapNet
@@ -333,12 +334,15 @@ pub fn unmanaged_option_in(text: &str) -> Option<String> {
 }
 
 /// The conf the engine reads under this app that sets a SwapNet option this
-/// app does not manage, and the line, or `None`.
+/// app does not manage, and the line, or `None`. The engine reads
+/// faststart.conf, each file faststart.conf names with `includeconf=`
+/// ([`crate::node::included_confs`]), and the folder's btx_rw.conf.
 pub fn unmanaged_conf_option(datadir: &Path) -> Option<(PathBuf, String)> {
-    for conf in [
-        datadir.join("faststart").join("faststart.conf"),
-        datadir.join("btx_rw.conf"),
-    ] {
+    let fast = datadir.join("faststart").join("faststart.conf");
+    let mut confs = vec![fast.clone()];
+    confs.extend(crate::node::included_confs(&fast, datadir));
+    confs.push(datadir.join("btx_rw.conf"));
+    for conf in confs {
         if let Ok(text) = std::fs::read_to_string(&conf) {
             if let Some(line) = unmanaged_option_in(&text) {
                 return Some((conf, line));
@@ -1074,6 +1078,46 @@ mod tests {
             unmanaged_conf_option(d).unwrap().0,
             d.join("faststart").join("faststart.conf")
         );
+    }
+
+    /// A file faststart.conf includes is read by the engine, so a SwapNet
+    /// option set there counts; one only an included file includes is not
+    /// read by the engine, and does not.
+    #[test]
+    fn an_unmanaged_option_in_an_included_conf_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::create_dir_all(d.join("faststart")).unwrap();
+        let fast = d.join("faststart").join("faststart.conf");
+        std::fs::write(&fast, "server=1\nincludeconf=extra.conf\n").unwrap();
+        assert_eq!(unmanaged_conf_option(d), None, "a missing include");
+        std::fs::write(d.join("extra.conf"), "swapnetowner=eve\n").unwrap();
+        assert_eq!(
+            unmanaged_conf_option(d),
+            Some((d.join("extra.conf"), "swapnetowner=eve".to_string()))
+        );
+        // Absolute, under a section and with a prefix: all followed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let abs = elsewhere.path().join("other.conf");
+        std::fs::write(&abs, "[main]\nswapnetmode=maker\n").unwrap();
+        std::fs::write(d.join("extra.conf"), "server=1\n").unwrap();
+        std::fs::write(
+            &fast,
+            format!("[main]\nmain.includeconf = {} # mine\n", abs.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            unmanaged_conf_option(d),
+            Some((abs.clone(), "swapnetmode=maker".to_string()))
+        );
+        // One level only, as the engine reads it.
+        std::fs::write(&abs, "includeconf=deeper.conf\n").unwrap();
+        std::fs::write(d.join("deeper.conf"), "swapnetowner=eve\n").unwrap();
+        assert_eq!(unmanaged_conf_option(d), None);
+        // btx_rw.conf's own includeconf is never read by the engine.
+        std::fs::write(&fast, "server=1\n").unwrap();
+        std::fs::write(d.join("btx_rw.conf"), "includeconf=deeper.conf\n").unwrap();
+        assert_eq!(unmanaged_conf_option(d), None);
     }
 
     #[cfg(unix)]
