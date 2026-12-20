@@ -82,7 +82,7 @@ describe("the SwapNet row", () => {
     expect(backupLine(card({}))).toContain("/home/me/.btx/swapnet");
     expect(backupLine(card({}))).toContain("shared-p2p");
     expect(backupLine(card({}))).not.toContain("DPAPI");
-    expect(backupLine(card({ windows: true }))).toContain("only the same Windows user on this computer can restore it");
+    expect(backupLine(card({ windows: true }))).toContain("a copy of it works anywhere: keep that backup as private as your wallet");
     // Shown with the switch off once SwapNet has files.
     expect(swapnetView(card({ files: ["/x/swapnet/vault.key"] })).lines).toEqual([backupLine(card({}))]);
     expect(swapnetView(card({ wanted: true, state: "node_stopped" })).lines).toContain(backupLine(card({})));

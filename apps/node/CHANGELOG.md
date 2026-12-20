@@ -14,6 +14,11 @@ root).
   no longer counts an attestation request for a block still being checked as
   a strike, and no longer bans an honest attestor on its netgroup budget.
   SwapNet stays off unless switched on in Settings.
+- **SwapNet's wallet is loaded again after the node restarts.** btxd does
+  not reload a wallet by itself, so with SwapNet switched on it ran unbound
+  ("Bound wallet is not loaded") after every restart until the Wallet screen
+  was opened. The app now loads it a minute after each start and checks again
+  every five minutes.
 - **A witness may trail its peers by a few blocks and still say "unspent"**
   (`btx-witness --max-blocks-behind <n>`, 0 to 12, default 3; the app uses 3).
   0.9.2 allowed one block, and witness-1, whose node trails its peers by 2 to
@@ -57,8 +62,9 @@ root).
     `vault.key`, `vault.key.dpapi` on Windows, `foreign-vault.json`) and
     `shared-p2p/` are never touched by Remove node data, Fast-forward or the
     read-block repair. The card says where they are and to back them up with
-    the wallet; on Windows the vault key is DPAPI-protected and only the same
-    Windows user on the same computer can restore it.
+    the wallet. On Windows the vault key is a plain file that only the
+    Windows account can read on that computer, but a copy works anywhere, so
+    the backup must be kept as private as the wallet.
   - **Windows** has one hook (`SWAPNET_SWITCH_ON_WINDOWS`) that greys the
     switch out there; it is enabled.
 

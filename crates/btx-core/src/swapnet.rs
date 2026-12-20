@@ -18,8 +18,11 @@
 //!   `getswapnetworkinfo`, not a start failure (contrib/swapnet/swapnet/
 //!   embedded.py:129-132).
 //! * It keeps its state under the NETWORK datadir (`GetDataDirNet()`):
-//!   `swapnet/state.sqlite` (journal), `swapnet/vault.key` (or, on Windows,
-//!   `swapnet/vault.key.dpapi`), `swapnet/foreign-vault.json`, and the shared
+//!   `swapnet/state.sqlite` (journal), `swapnet/vault.key` (on Windows too at
+//!   6a971bc6: a plain file under a DACL for the user and SYSTEM;
+//!   `vault_protection.load_master`, which would write `vault.key.dpapi`, is
+//!   never called, measured on this PC 2026-12-20; the app still keeps that
+//!   name safe), `swapnet/foreign-vault.json`, and the shared
 //!   control plane in `shared-p2p/` (embedded.py:45-53,
 //!   vault_protection.py:37, node.cpp:324). On mainnet that is the datadir
 //!   itself; on regtest it is `<datadir>/regtest`.
@@ -333,6 +336,35 @@ pub async fn note_from_node(rpc: &dyn Rpc, datadir: &Path) -> Option<PqSigning> 
     Some(pq)
 }
 
+/// Load the wallet this launch bound SwapNet to, when the node has it on
+/// disk but not loaded. btxd does not reload a wallet made with plain
+/// `createwallet` after a restart, and SwapNet then runs unbound: upstream's
+/// own warning is "Bound wallet is not loaded. loadwallet is required after a
+/// restart". Measured on the 0.34.18 AppImage, 2026-12-20: `listwallets` was
+/// `[]` 105 s after every restart until the Wallet screen was opened.
+///
+/// Asks only while the launch marker names a wallet (switched on, not held
+/// back): one `listwallets`, and `loadwallet` only when the name is missing.
+/// Returns the name it loaded.
+pub async fn keep_wallet_loaded(rpc: &dyn Rpc, datadir: &Path) -> Option<String> {
+    let name = wanted(datadir)?.wallet?;
+    let loaded = rpc.call("listwallets", json!([])).await.ok()?;
+    if loaded
+        .as_array()?
+        .iter()
+        .any(|w| w.as_str() == Some(name.as_str()))
+    {
+        return None;
+    }
+    match rpc.call("loadwallet", json!([name])).await {
+        Ok(_) => Some(name),
+        Err(e) => {
+            eprintln!("[node-app] SwapNet: its wallet {name} could not be loaded: {e}");
+            None
+        }
+    }
+}
+
 /// The last `pq_signing` this app kept, if any.
 pub fn last_pq_signing(datadir: &Path) -> Option<PqSigning> {
     let raw = std::fs::read_to_string(datadir.join(PQ_SIGNING_FILE)).ok()?;
@@ -505,6 +537,62 @@ pub async fn read_running(rpc: &dyn Rpc) -> Seen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A node that lists `loaded` and records every call.
+    struct Wallets {
+        loaded: Vec<&'static str>,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Rpc for Wallets {
+        async fn call(&self, method: &str, params: Value) -> crate::error::AppResult<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{method} {params}"));
+            match method {
+                "listwallets" => Ok(json!(self.loaded)),
+                "loadwallet" => Ok(json!({"name": params[0]})),
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+
+    fn wallets(loaded: &[&'static str]) -> Wallets {
+        Wallets {
+            loaded: loaded.to_vec(),
+            calls: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_bound_wallet_is_loaded_after_a_restart_and_only_then() {
+        let dd = tempfile::tempdir().unwrap();
+        // Switched on with a wallet, which the restarted node has not loaded.
+        set_wanted(dd.path(), Some(&default_mode(Some("btxnode")))).unwrap();
+        let node = wallets(&[]);
+        assert_eq!(
+            keep_wallet_loaded(&node, dd.path()).await.as_deref(),
+            Some("btxnode")
+        );
+        assert_eq!(
+            *node.calls.lock().unwrap(),
+            vec!["listwallets []", "loadwallet [\"btxnode\"]"]
+        );
+        // Already loaded: one read, nothing loaded.
+        let node = wallets(&["btxnode"]);
+        assert_eq!(keep_wallet_loaded(&node, dd.path()).await, None);
+        assert_eq!(*node.calls.lock().unwrap(), vec!["listwallets []"]);
+        // Switched on without a wallet, and switched off (or held back): the
+        // node is not asked at all.
+        set_wanted(dd.path(), Some(&default_mode(None))).unwrap();
+        let node = wallets(&[]);
+        assert_eq!(keep_wallet_loaded(&node, dd.path()).await, None);
+        set_wanted(dd.path(), None).unwrap();
+        assert_eq!(keep_wallet_loaded(&node, dd.path()).await, None);
+        assert!(node.calls.lock().unwrap().is_empty());
+    }
 
     fn default_mode(wallet: Option<&str>) -> Wanted {
         Wanted {

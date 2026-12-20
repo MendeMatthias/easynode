@@ -4245,6 +4245,10 @@ fn spawn_chain_agreement_checker(state: &AppState, gen: u64) {
             // (`btx_core::swapnet::mode_for`); one more read-only call every
             // five minutes.
             btx_core::swapnet::note_from_node(&rpc, &node_datadir()).await;
+            // SwapNet's wallet, which btxd does not reload after a restart.
+            if let Some(name) = btx_core::swapnet::keep_wallet_loaded(&rpc, &node_datadir()).await {
+                eprintln!("[node-app] SwapNet: loaded its wallet {name} after the node started");
+            }
             let ask = rpc.clone();
             let agreement = btx_core::chain_agreement::check(
                 &client,
@@ -10489,7 +10493,8 @@ fn swarm_restart_step(
 /// hook that greys it out there: set it to `false` and the switch is shown
 /// greyed out with [`SWAPNET_WINDOWS_REFUSAL`], every launch keeps SwapNet
 /// off, and nothing else changes. ENABLED: upstream ships SwapNet for Windows
-/// (its vault key is protected with DPAPI there, `vault.key.dpapi`).
+/// (at 6a971bc6 its vault key there is a plain `vault.key` under a DACL for
+/// the user and SYSTEM; the DPAPI writer is not called).
 pub const SWAPNET_SWITCH_ON_WINDOWS: bool = true;
 
 /// Whether this build lets the SwapNet switch be on, on this OS.
@@ -10613,8 +10618,8 @@ pub struct SwapnetCard {
     pub folder: String,
     /// Which of its files are there now.
     pub files: Vec<String>,
-    /// Windows: the vault key is protected with DPAPI, which only the same
-    /// Windows user on the same computer can open.
+    /// Windows: the vault key is a plain file under a DACL for the user and
+    /// SYSTEM, so a copy of it works anywhere (no DPAPI at 6a971bc6).
     pub windows: bool,
 }
 
