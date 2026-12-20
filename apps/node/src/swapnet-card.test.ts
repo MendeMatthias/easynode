@@ -70,6 +70,23 @@ describe("the SwapNet row", () => {
     expect(v.desc).not.toContain("-swapnet=0");
   });
 
+  it("says why SwapNet stays off when the Wallet is off or a conf sets what this app does not manage", () => {
+    const why = "SwapNet stays off while the Wallet is switched off in Settings: SwapNet works with this app's wallet.";
+    const v = swapnetView(card({ wanted: true, state: "kept_off", why }));
+    expect(v).toMatchObject({ checked: true, disabled: false, attention: true, desc: why });
+  });
+
+  it("says SwapNet still runs until the next start when it is kept off under a running node", () => {
+    const why = "SwapNet stays off while the Wallet is switched off in Settings: SwapNet works with this app's wallet.";
+    const v = swapnetView(card({ wanted: true, state: "stops_next_start", why }));
+    expect(v.desc.startsWith(why)).toBe(true);
+    expect(v.desc).toContain("Until then SwapNet is still running.");
+    expect(v.attention).toBe(true);
+    const plain = swapnetView(card({ wanted: false, state: "stops_next_start" }));
+    expect(plain.desc).toBe("Off at the next node start. Until then SwapNet is still running. Nothing it wrote is deleted.");
+    expect(plain.attention).toBe(false);
+  });
+
   it("is greyed out with the reason on a signer and where this build keeps it off, but can always be switched off", () => {
     const s = swapnetView(card({ state: "signer", why: "This node signs blocks for mirrors, so SwapNet stays off here." }));
     expect(s).toMatchObject({ checked: false, disabled: true });
@@ -94,6 +111,7 @@ describe("the SwapNet row", () => {
       "signer",
       "off",
       "start_failed",
+      "kept_off",
       "starts_next_start",
       "stops_next_start",
       "restarting",

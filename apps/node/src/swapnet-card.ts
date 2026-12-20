@@ -26,6 +26,7 @@ export type SwapnetCard = {
     | "signer"
     | "off"
     | "start_failed"
+    | "kept_off"
     | "starts_next_start"
     | "stops_next_start"
     | "restarting"
@@ -126,10 +127,20 @@ export function swapnetView(c: SwapnetCard): SwapnetView {
         lines: [backupLine(c)],
       };
     }
+    case "kept_off":
+      // Switched on, but the Wallet is off or a conf sets a SwapNet option
+      // this app does not manage: the reason, in the backend's words.
+      return { ...base, attention: true, desc: c.why, lines: [backupLine(c)] };
     case "starts_next_start":
       return { ...base, desc: `On at the next node start. ${SWAPNET_MANDATE}`, lines: onLines([]) };
     case "stops_next_start":
-      return { ...base, desc: "Off at the next node start. Until then SwapNet is still running. Nothing it wrote is deleted." };
+      // `why` is set when SwapNet is kept off (Wallet off, or a conf line)
+      // while the node still runs it; empty when the switch was turned off.
+      return {
+        ...base,
+        attention: c.why !== "",
+        desc: `${c.why ? `${c.why} ` : ""}Off at the next node start. Until then SwapNet is still running. Nothing it wrote is deleted.`,
+      };
     case "restarting":
       return {
         ...base,

@@ -1103,6 +1103,7 @@ pub fn build_node_command(
     args.extend(crate::swapnet::launch_args(
         node_has_swapnet(btxd),
         node_has_swapnet_mode(btxd),
+        node_has_swapnet_publish(btxd),
         datadir,
     ));
     // The model network ("the swarm"), which has no version to gate on: an
@@ -1907,6 +1908,24 @@ pub fn node_has_swapnet_mode(btxd: &Path) -> bool {
     let minor = v.get(1).copied().unwrap_or(0);
     let patch = v.get(2).copied().unwrap_or(0);
     (major, minor, patch) >= (0, 34, 17)
+}
+
+/// Whether the btxd at `path` has `-swapneturl` and `-swapnetendpoint`, i.e.
+/// is v0.34.18 or newer (swapnet/node.cpp:249-250 at 6a971bc6; v0.34.17
+/// registers only `-swapnet`, `-swapnetmode`, `-swapnetwallet` and
+/// `-swapnetowner`). Fails safe to `false`: an older engine refuses the
+/// unknown argument.
+pub fn node_has_swapnet_publish(btxd: &Path) -> bool {
+    let Some(tag) = release_tag_from_btxd_path(btxd) else {
+        return false;
+    };
+    let Some(v) = parse_tag_version(&tag) else {
+        return false;
+    };
+    let major = v.first().copied().unwrap_or(0);
+    let minor = v.get(1).copied().unwrap_or(0);
+    let patch = v.get(2).copied().unwrap_or(0);
+    (major, minor, patch) >= (0, 34, 18)
 }
 
 /// Whether the btxd at `path` has `-swapnet`, i.e. is v0.34.16 or newer.

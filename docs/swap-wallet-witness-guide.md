@@ -42,8 +42,10 @@ qID refuses values taken from two different tips in one call. Every swap answer
 names the tip it was read at. A witness reads the tip before and after it
 answers, and when a block arrived in between it answers
 `503 the chain moved while this was answered; ask again` instead. So two answers
-that carry the same `X-Btx-Tip-Hash` were read at the same block. When they do
-not match, read again until they do, or treat the decision as not ready.
+that carry the same `X-Btx-Tip-Hash` were read at the same tip. The one case
+this cannot see is a reorg away and back to the same block within a single
+answer. When they do not match, read again until they do, or treat the decision
+as not ready. Swap answers carry `Cache-Control: no-store`.
 
 ## The ML-DSA switch-off height: null, never missing
 
@@ -61,7 +63,10 @@ passes on regtest, where a height is set, and is refused on mainnet.
  "tip_hash": "...", "tip_height": 300000, ...}
 ```
 
-Pass `mldsa_disable_height` to qID as it comes. If you read btxd yourself, copy
+Pass `mldsa_disable_height` to qID as it comes, once witnesses from different
+operators agree on it at the same `tip_hash`; treat any disagreement as not
+ready. One witness that is stale, or lying, can say `null` where a height is
+set. If you read btxd yourself, copy
 it as `pq_signing.mldsa_disable_height ?? null`. A witness whose node is older
 than BTX 0.34.18 answers 503: it cannot say whether a height is set, and `null`
 would claim that none is.

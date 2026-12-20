@@ -8,6 +8,17 @@ root).
 
 ## [Unreleased]
 
+- **SwapNet publishes no contact, whatever a conf file says** (security
+  audit, 2026-12-20). With SwapNet switched on, the node now starts with an
+  empty `-swapneturl=` and `-swapnetendpoint=` on BTX 0.34.18, so a URL or
+  address left in a conf file is never published in SwapNet's signed
+  directory. A conf file that sets another SwapNet option this app does not
+  manage (owner rights, a mode, the directory switch, private services) now
+  keeps SwapNet off, and the card names the line. SwapNet also stays off
+  while the Wallet is switched off, since it works with this app's wallet.
+  The check for a failed SwapNet start now reads only upstream's own log
+  lines, the launch file is replaced in one step instead of written through,
+  and the witness's swap answers carry `Cache-Control: no-store`.
 - **A SwapNet launch file that cannot be changed stops the start.** The node
   is started from a small file that says whether SwapNet runs. If the app
   could not remove or rewrite it (a file another program holds open), the
