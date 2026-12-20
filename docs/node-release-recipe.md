@@ -408,7 +408,10 @@ called it final, so this engine too is resolved by SHA everywhere.
   `check-engine-fleet-ready.sh` pass on `6a971bc6`. The regtest rehearsal
   stops at the co-signing step, as it has since 0.34.16 (see that section).
 * **Canary:** a copy of the 3060's live datadir, taken with btxd stopped,
-  ran the 0.34.18 Linux engine as a trusted mirror of the 3060 signer.
+  ran the 0.34.18 Linux engine as a trusted mirror of the 3060 signer for
+  33 minutes (2026-12-19 23:50 to 2026-12-20 00:24 UTC, 311,841 to 311,857):
+  at every two-minute check the same tip and block hash as the live 0.34.16
+  signer, 9 to 12 peers, no strike or misbehaviour line.
   Copying a datadir needs the LevelDB `*.log` files inside `blocks/index` and
   `chainstate`: a copy that skipped every `*.log` was refused with "Error
   initializing block database" by 0.34.16 and 0.34.18 alike.
