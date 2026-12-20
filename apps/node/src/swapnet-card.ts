@@ -71,7 +71,7 @@ export function backupLine(c: SwapnetCard): string {
     `SwapNet keeps its swap journal and vault keys in ${c.folder} and its network state in the shared-p2p folder beside it. ` +
     "Back both up with your wallet: a swap in progress needs them to finish or refund. Removing node data never touches them.";
   return c.windows
-    ? `${base} On Windows the vault key (vault.key.dpapi) is locked to your Windows account: only the same Windows user on this computer can restore it.`
+    ? `${base} On Windows the vault key (vault.key) is a plain file that only your Windows account can read on this computer, but a copy of it works anywhere: keep that backup as private as your wallet.`
     : base;
 }
 

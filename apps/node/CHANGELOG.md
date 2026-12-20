@@ -62,8 +62,9 @@ root).
     `vault.key`, `vault.key.dpapi` on Windows, `foreign-vault.json`) and
     `shared-p2p/` are never touched by Remove node data, Fast-forward or the
     read-block repair. The card says where they are and to back them up with
-    the wallet; on Windows the vault key is DPAPI-protected and only the same
-    Windows user on the same computer can restore it.
+    the wallet. On Windows the vault key is a plain file that only the
+    Windows account can read on that computer, but a copy works anywhere, so
+    the backup must be kept as private as the wallet.
   - **Windows** has one hook (`SWAPNET_SWITCH_ON_WINDOWS`) that greys the
     switch out there; it is enabled.
 

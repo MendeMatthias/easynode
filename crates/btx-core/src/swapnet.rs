@@ -18,8 +18,11 @@
 //!   `getswapnetworkinfo`, not a start failure (contrib/swapnet/swapnet/
 //!   embedded.py:129-132).
 //! * It keeps its state under the NETWORK datadir (`GetDataDirNet()`):
-//!   `swapnet/state.sqlite` (journal), `swapnet/vault.key` (or, on Windows,
-//!   `swapnet/vault.key.dpapi`), `swapnet/foreign-vault.json`, and the shared
+//!   `swapnet/state.sqlite` (journal), `swapnet/vault.key` (on Windows too at
+//!   6a971bc6: a plain file under a DACL for the user and SYSTEM;
+//!   `vault_protection.load_master`, which would write `vault.key.dpapi`, is
+//!   never called, measured on this PC 2026-12-20; the app still keeps that
+//!   name safe), `swapnet/foreign-vault.json`, and the shared
 //!   control plane in `shared-p2p/` (embedded.py:45-53,
 //!   vault_protection.py:37, node.cpp:324). On mainnet that is the datadir
 //!   itself; on regtest it is `<datadir>/regtest`.
