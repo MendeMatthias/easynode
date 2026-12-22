@@ -83,8 +83,12 @@ shopt -s nullglob
 # shell a release actually runs under on the release Mac. This read loop is the
 # portable equivalent and was written after `mapfile: command not found` on the
 # first run here.
+# SIGNED may be empty: a release that is only a .dmg has nothing the updater
+# serves. Read it from the glob itself: with nullglob on, `ls *.sig` without a
+# match is a plain `ls`, and every file was taken for a signature. And bash 3.2
+# calls an empty array unbound under `set -u`, hence ${SIGNED[@]+...} below.
 SIGNED=(); ALL=()
-while IFS= read -r line; do [ -n "$line" ] && SIGNED+=("$line"); done < <(cd "$ASSET_DIR" && ls -1 *.sig 2>/dev/null || true)
+for f in "$ASSET_DIR"/*.sig; do SIGNED+=("${f##*/}"); done
 while IFS= read -r line; do [ -n "$line" ] && ALL+=("$line"); done < <(cd "$ASSET_DIR" && ls -1 2>/dev/null || true)
 [ ${#ALL[@]} -gt 0 ] || { echo "error: $ASSET_DIR is empty" >&2; exit 1; }
 
@@ -203,7 +207,7 @@ echo
 # Not the real check, which happens against the released bytes below, but there
 # is no point uploading 450 MB to discover the signature was wrong.
 echo "==> verifying local signatures against the pubkey in tauri.conf.json"
-for s in "${SIGNED[@]}"; do
+for s in ${SIGNED[@]+"${SIGNED[@]}"}; do
   artifact="${s%.sig}"
   [[ -f "$ASSET_DIR/$artifact" ]] || { echo "error: $s has no artifact $artifact" >&2; exit 1; }
   if python3 "$VERIFY" "$CONF" "$ASSET_DIR/$artifact" >/dev/null 2>&1; then
@@ -289,7 +293,7 @@ done
 
 echo
 echo "==> verifying signatures against the RELEASED bytes"
-for s in "${SIGNED[@]}"; do
+for s in ${SIGNED[@]+"${SIGNED[@]}"}; do
   artifact="${s%.sig}"
   if python3 "$VERIFY" "$CONF" "$tmp/$artifact" >/dev/null 2>&1; then
     echo "      ok   $artifact"

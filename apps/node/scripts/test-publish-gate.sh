@@ -74,6 +74,20 @@ run
 grep -q "amd64.deb has no" "$T/out" && { echo "FAIL: a signed .deb was refused for a missing .sig"; cat "$T/out"; exit 1; }
 echo "   pass"
 
+echo "== a release that is only a .dmg: nothing for the updater, passes =="
+# A Mac-only download (0.10.2). With no .sig in the folder the script took
+# every file for a signed one and refused the .dmg.
+ALL_ASSETS="$A"; A="$T/dmg-only"; mkdir "$A"
+printf 'dmg bytes' > "$A/BTX-Node_${VER}_aarch64.dmg"
+( cd "$A" && sha256sum "BTX-Node_${VER}_aarch64.dmg" ) > "$A/SHA256SUMS"
+run
+grep -q "DRY RUN complete" "$T/out" || { echo "FAIL: a .dmg alone did not pass the offline checks"; cat "$T/out"; exit 1; }
+printf 'tampered' > "$A/BTX-Node_${VER}_aarch64.dmg"
+run
+grep -q "aarch64.dmg does not match the gate run" "$T/out" || { echo "FAIL: a changed .dmg was not caught"; cat "$T/out"; exit 1; }
+A="$ALL_ASSETS"
+echo "   pass"
+
 echo "== the box's own node on a fork: refused before any asset is read =="
 observer_row FORK
 run

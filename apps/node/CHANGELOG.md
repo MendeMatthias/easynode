@@ -8,15 +8,22 @@ root).
 
 ## [Unreleased]
 
-- **A signer key pinned in an included file is not pinned twice.** When a
-  file faststart.conf includes already pins a signer key, the app no longer
-  passes that key to the node again at start. The node refuses to start on
-  a key pinned twice.
+## [0.10.2] - not released yet · mac only (linux and windows stay on 0.10.1)
+
+**The Mac app is signed and checked by Apple.** A downloaded copy opens with
+no "damaged" message and no Terminal command. The engine is still BTX v0.34.18.
+
+The app does not offer this version as an update: a Mac on 0.10.1 works as it
+is and moves on with the next full release. To get it now, download it from
+easybtx.com/node.
+
+- **A setting in an included conf file is not repeated at start.** When a file
+  that faststart.conf includes already makes a setting, the app no longer
+  passes it to the node a second time. The node could refuse to start on it.
 - **On a Mac, the app leaves a good engine signature alone.** Until now it
   signed the node engine again on every start, which would remove Apple's
   signature. It now signs only an engine that has no valid signature, such as
-  one you built yourself. This prepares a Mac app that opens without the
-  "damaged" message.
+  one you built yourself.
 
 ## [0.10.1] - 2026-12-21 · mac + linux + windows
 
