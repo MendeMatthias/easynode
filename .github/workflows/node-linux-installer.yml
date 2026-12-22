@@ -174,9 +174,22 @@ env:
   # qualification ready on sm_86, and as a 0.34.16 mirror on a copy of the
   # live datadir it followed the 0.34.15 signer block for block). The install
   # key is plain `v0.34.16`, equal to what the binary reports.
-  PROVEN_BTXD_RUN_ID: "45523343898"
-  PROVEN_BTXD_ARTIFACT: "btxd-linux-074dac167c26c1e091198f691ed5727817dba88a"
-  PROVEN_BTXD_COMMIT: "074dac167c26c1e091198f691ed5727817dba88a"
+  #
+  # MOVED 2026-12-20 to v0.34.18 = 6a971bc6, by SHA again: upstream moved the
+  # tag v0.34.18 once (from 12d49e6a) before calling it final on 2026-12-15.
+  # Same build as 0.34.16, with cryptography 51.0.1 in the SwapNet worker,
+  # which is what upstream now tests. Run 50551485406, dispatched on
+  # claude/engine-0.34.18 at 65f96341 for that commit: completed success, log
+  # proved `tree pristine at 6a971bc6...`, `native model network ... OFF`,
+  # BUILD_GIT_DIRTY 0, architectures present sm_120 sm_75 sm_86 sm_89,
+  # `BTX daemon version v0.34.18`, SMOKE PASSED, and the artifact carries
+  # libcublasLt.so.13 and a Python runtime of 760 files. Artifact 17335868090,
+  # 454300835 bytes. On the project's RTX 3060 the same day these bytes passed
+  # check-engine-tag.sh's source checks and, as a mirror on a copy of the live datadir, joined
+  # at the network's tip. The install key is plain `v0.34.18`.
+  PROVEN_BTXD_RUN_ID: "50551485406"
+  PROVEN_BTXD_ARTIFACT: "btxd-linux-6a971bc6190155bb3204bcf7fdac9389916c31a4"
+  PROVEN_BTXD_COMMIT: "6a971bc6190155bb3204bcf7fdac9389916c31a4"
 
 jobs:
   build-node-linux:

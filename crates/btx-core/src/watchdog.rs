@@ -467,7 +467,7 @@ pub fn shipped_keys_missing(live_pin: &[String]) -> Vec<&'static str> {
 
 /// Which file in the node folder explains a shipped key the engine does not
 /// hold, from the app's own reading of them (`node::rw_conf_pins`,
-/// `node::conf_pins`). The launch leaves a key to a file that already pins it
+/// `node::conf_pins_with_includes`). The launch leaves a key to a file that already pins it
 /// rather than repeat it on the command line, so a key the app reads in a
 /// file and the engine does not hold was dropped by the engine's reading of
 /// that file. `None` when the app put every missing key on the command line

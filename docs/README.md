@@ -6,6 +6,8 @@
   it, and the parts we have not verified.
 - **[node-release-recipe.md](node-release-recipe.md)**: how a release is cut,
   including the two engine gates that must both pass first.
+- **[mac-signing.md](mac-signing.md)**: how the Mac app is signed and notarized,
+  why the bundled Python needs no entitlement, and what is tested.
 - **[archival-capacity.md](archival-capacity.md)**: how many peers can still
   serve a block body (measured: one), and what an unpruned node actually costs
   on disk (measured: 123.8 GiB of blocks on 2026-09-04, which is more than the

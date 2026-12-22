@@ -27,13 +27,13 @@ rc, while the network is calm.
 
 | | |
 |---|---|
-| Shipping release | **v0.34.16** (published 2026-11-07, GitHub "Latest"). `origin/main` == `074dac167c26c1e091198f691ed5727817dba88a`. **The tag was moved**: cut at `d27530af` ("release: mark this branch 0.34.16"), later moved to `074dac16` ("release: keep the CPython termios extension out of the Linux archive", committed 2026-11-15). Pin the SHA, never the tag name. |
+| Shipping release | **v0.34.18** (final 2026-12-15, GitHub "Latest"). Tag `v0.34.18` == `6a971bc6190155bb3204bcf7fdac9389916c31a4`; **the tag was moved** once, from `12d49e6a`, before it was called final. Pin the SHA, never the tag name. `release-0.34.19` (btxchain/btx#1492) is in review, not released. The previous row: v0.34.16 == `074dac16` (moved from `d27530af`). |
 | Prerelease | **v0.34.17** (2026-11-20, `3808e2a9`). Not for any app: upstream re-cut it three times, its `SHA256SUMS` is unsigned, trusted-mirror defects are open against it, and it turns SwapNet on by default. |
 | Release candidate | **v0.35.0-rc1** (2026-10-13, pre-release, `849fb2d8`) is still the only 0.35 tag. |
 | 0.35 work | As of 10-29, not read again for v3: `btx-035/lab`, `btx-035/swarm`, `btx-035/atlas-native`, `btx-035/model-security-v2`, merging toward a 0.35 final that has no tag. Parts of it shipped in 0.34.16 instead (below). |
 | 0.34.16 | v2 said "**Will not exist**" (numair, 10-25, Telegram #1924). It shipped 13 days later, with 1,419 commits since 0.34.15. An announcement is not a release plan: **read the tags.** |
 | 0.35 ETA | Jpp, 10-25: "2 weeks max", so about Nov 8. Not met; 0.34.16 and 0.34.17 came instead. No date today. |
-| Who pins what | easyNode 0.7.16 ships v0.34.15 (`476f3f23`); 0.8.0 (Linux and Windows, 2026-11-25) moves to v0.34.16 (`074dac16`), and the Mac stays on 0.34.15 until its engine is built from source. AInode's app pins 0.34.16 since 0.9.0, and its public host runs 0.34.16 since 11-20, while `host/remote-setup.sh` and `host/vast/vast-host.sh` still install 0.34.15. |
+| Who pins what | easyNode 0.8.0 (Linux and Windows, 2026-11-25) moved to v0.34.16 (`074dac16`); the next easyNode moves to v0.34.18 (`6a971bc6`) on Linux, Windows and the Mac source build (branch `claude/engine-0.34.18`, 2026-12-20). AInode's app still pins 0.34.16 (`app/scripts/stage-engine*.sh`, `build-engine-macos.sh`), per the pin census of 2026-12-20. |
 | Stale doc | The btx repo's CLAUDE.md said "0.34.9-dev, last tag v0.34.8" on 10-29. Do not take the version from prose; `CMakeLists.txt` at `074dac16` says 0.34.16. |
 
 ### Must-know before touching anything

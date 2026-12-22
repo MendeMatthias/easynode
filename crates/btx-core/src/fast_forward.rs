@@ -2093,6 +2093,18 @@ mod tests {
 
     /// Paths in the record come from a file: the dated folder must be one
     /// this module names and every entry chain data, or nothing is touched.
+    /// Fast-forward moves chain data aside and back; SwapNet's state is not
+    /// chain data and is never in what it moves.
+    #[test]
+    fn swapnet_state_is_never_chain_data() {
+        for d in crate::swapnet::STATE_DIRS {
+            assert!(!CHAIN_DATA.contains(d), "{d}");
+        }
+        for f in crate::swapnet::STATE_FILES {
+            assert!(!CHAIN_DATA.iter().any(|c| f.starts_with(c)), "{f}");
+        }
+    }
+
     #[test]
     fn a_record_that_names_anything_but_chain_data_is_refused() {
         // Two levels down, so a check that let ".." through would still only

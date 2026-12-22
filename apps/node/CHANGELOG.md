@@ -8,6 +8,66 @@ root).
 
 ## [Unreleased]
 
+- **A signer key pinned in an included file is not pinned twice.** When a
+  file faststart.conf includes already pins a signer key, the app no longer
+  passes that key to the node again at start. The node refuses to start on
+  a key pinned twice.
+- **On a Mac, the app leaves a good engine signature alone.** Until now it
+  signed the node engine again on every start, which would remove Apple's
+  signature. It now signs only an engine that has no valid signature, such as
+  one you built yourself. This prepares a Mac app that opens without the
+  "damaged" message.
+
+## [0.10.1] - 2026-12-21 · mac + linux + windows
+
+**One fix from the security audit (PR #275).** Nothing else changes: the
+engine is still BTX v0.34.18, and SwapNet is still off unless you switch it on.
+
+For the Mac this is the first build since 0.7.12, so a Mac gets everything from
+0.7.13 to 0.10.1 at once, engine v0.34.18 and SwapNet included.
+
+- **The conf checks read included files too.** A file that faststart.conf
+  names with `includeconf=` is read by the node as part of faststart.conf.
+  The check that keeps SwapNet off when a conf sets an option this app does
+  not manage, and the check for a signing key the app does not manage (which
+  keeps the node off the mirror launch and off signing for the swarm), now
+  read those files as well. Like the node, they follow one level only.
+
+## [0.10.0] - 2026-12-20 · linux + windows (no mac build; the mac stays on the version it has)
+
+**Engine BTX v0.34.18, and SwapNet inside, off unless you switch it on (PRs
+#267 to #273).** A node that only syncs or signs changes nothing it does: the
+new engine has no consensus change for a node at the tip, and SwapNet starts
+only when you switch it on in Settings. The live signer behind the trusted
+mirrors has run this engine since 2026-12-20.
+
+- **SwapNet publishes no contact, whatever a conf file says** (security
+  audit, 2026-12-20). With SwapNet switched on, the node now starts with an
+  empty `-swapneturl=` and `-swapnetendpoint=` on BTX 0.34.18, so a URL or
+  address left in a conf file is never published in SwapNet's signed
+  directory. A conf file that sets another SwapNet option this app does not
+  manage (owner rights, a mode, the directory switch, private services) now
+  keeps SwapNet off, and the card names the line. SwapNet also stays off
+  while the Wallet is switched off, since it works with this app's wallet.
+  The check for a failed SwapNet start now reads only upstream's own log
+  lines, the launch file is replaced in one step instead of written through,
+  and the witness's swap answers carry `Cache-Control: no-store`.
+- **A SwapNet launch file that cannot be changed stops the start.** The node
+  is started from a small file that says whether SwapNet runs. If the app
+  could not remove or rewrite it (a file another program holds open), the
+  node would have started SwapNet although the switch, the signer rule or a
+  hold said no. The start now stops with a sentence naming the file to delete.
+- **Engine BTX v0.34.18** (`6a971bc6`, upstream's final, GitHub "Latest"),
+  on Linux, Windows and the Mac source build, and the ModelNet engine for the
+  swarm switch. No consensus change for a node at the tip; the trusted mirror
+  no longer counts an attestation request for a block still being checked as
+  a strike, and no longer bans an honest attestor on its netgroup budget.
+  SwapNet stays off unless switched on in Settings.
+- **SwapNet's wallet is loaded again after the node restarts.** btxd does
+  not reload a wallet by itself, so with SwapNet switched on it ran unbound
+  ("Bound wallet is not loaded") after every restart until the Wallet screen
+  was opened. The app now loads it a minute after each start and checks again
+  every five minutes.
 - **A witness may trail its peers by a few blocks and still say "unspent"**
   (`btx-witness --max-blocks-behind <n>`, 0 to 12, default 3; the app uses 3).
   0.9.2 allowed one block, and witness-1, whose node trails its peers by 2 to
@@ -19,6 +79,43 @@ root).
   browsers), so a
   wallet can hold it to a stricter rule; and a wallet must take "unspent" from
   its quorum of witnesses, never from one. Every other check is unchanged.
+- **SwapNet switch in Settings (off unless you switch it on).** "Nothing
+  spends without your mandate. SwapNet locks wallet coins only when it funds
+  a swap you approved." Off, every launch still passes `-swapnet=0`. On, the
+  node starts with `-swapnet=1` and `-swapnetwallet=<this app's wallet>`,
+  naming no mode, so SwapNet's own default applies (taker when unset, and a
+  mode the owner saved in SwapNet is kept), with `-swapneturl=` and
+  `-swapnetendpoint=` left empty and never with `-swapnetdirectory`, so
+  this node publishes no contact. No migration turns it on, and it is refused on a node
+  that signs blocks for mirrors (the swarm's gate).
+  - **Recovery near an ML-DSA switch-off height.** When
+    `getblockchaininfo.pq_signing.mldsa_disable_height` is set and the tip
+    plus the longest SwapNet BTX lock (2,094 blocks with upstream's default
+    policy) plus `mldsa_relay_window_blocks` reaches it, the node starts in
+    `-swapnetmode=recovery` (0.34.17+; on 0.34.16, which has no modes,
+    SwapNet stays off instead) and the card says why. The field is absent on
+    every network today, which means no mode is passed. Decided at each start from the
+    last `pq_signing` the app read (every five minutes while the node runs),
+    so a height that comes into reach while the node runs takes effect at its
+    next start.
+  - **A SwapNet start that fails no longer stops the node.** btxd's "SwapNet
+    could not start (...)" is caught: SwapNet is held back (the switch is
+    never flipped), the node starts again without it, the restarts for that
+    cause stop, and the card says SwapNet could not start, with SwapNet's own
+    reason, and that turning it off and on in Settings tries again.
+  - **The card** shows BTX/BTC and BTX/LTC only (BTX/ETH and BTX/BNB stay
+    hidden while btxchain/btx#1064 is open; display only, SwapNet's asset
+    policy is not changed), and the mode, peers and wallet warning from
+    `getswapnetworkinfo` while SwapNet runs.
+  - **Your swap keys are kept.** SwapNet's `swapnet/` folder (`state.sqlite`,
+    `vault.key`, `vault.key.dpapi` on Windows, `foreign-vault.json`) and
+    `shared-p2p/` are never touched by Remove node data, Fast-forward or the
+    read-block repair. The card says where they are and to back them up with
+    the wallet. On Windows the vault key is a plain file that only the
+    Windows account can read on that computer, but a copy works anywhere, so
+    the backup must be kept as private as the wallet.
+  - **Windows** has one hook (`SWAPNET_SWITCH_ON_WINDOWS`) that greys the
+    switch out there; it is enabled.
 
 ## [0.9.2] - 2026-11-28 · linux + windows (no mac build; the mac stays on the version it has)
 

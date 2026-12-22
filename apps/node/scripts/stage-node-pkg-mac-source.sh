@@ -32,6 +32,15 @@
 #   cannot reach MTLCompilerService and silently falls back to CPU. The app never
 #   passes -daemon; keep it that way.
 #
+# ⚠ From 0.34.16 btxd embeds Python for its SwapNet worker (cmake/SwapNet.cmake)
+#   and there is no switch for it: btxd links Python.framework, also when run
+#   with -swapnet=0. Upstream's scripts/release/bundle_macos_python_runtime.py
+#   puts the runtime at lib/Python.framework beside bin/ and points btxd at it
+#   through @loader_path. btxd-macos.yml runs that bundler and tests the result,
+#   so give this script that workflow's artifact: its lib/ is carried as it is.
+#   A hand build that still names a Python outside the package is refused here;
+#   run upstream's bundler on it first. This script does not bundle Python.
+#
 # Usage:
 #   stage-node-pkg-mac-source.sh <btx-build-dir> [expected-version]
 #   e.g. stage-node-pkg-mac-source.sh ~/src/btx/build v0.33.3
@@ -74,8 +83,30 @@ else
 fi
 
 for f in btxd btx-cli; do
-  [[ -x "$SRC_BIN/$f" ]] || { echo "error: $SRC_BIN/$f not found or not executable" >&2; exit 1; }
+  [[ -f "$SRC_BIN/$f" ]] || { echo "error: $SRC_BIN/$f not found" >&2; exit 1; }
+  # A downloaded CI artifact has lost its executable bits.
+  [[ -x "$SRC_BIN/$f" ]] || { echo "error: $SRC_BIN/$f is not executable. For a downloaded CI artifact run: chmod +x \"$SRC_BIN/btxd\" \"$SRC_BIN/btx-cli\"" >&2; exit 1; }
 done
+
+# A btxd that names a Python must find it inside the package, and nowhere else.
+# Checked before btxd is run, so a missing runtime is named as what it is.
+PY_REFS="$(otool -L "$SRC_BIN/btxd" | awk 'NR>1 && /Python/ {print $1}')"
+if [[ -n "$PY_REFS" ]]; then
+  while IFS= read -r ref; do
+    case "$ref" in
+      @loader_path/../lib/Python.framework/*)
+        [[ -f "$SRC_ROOT/lib/${ref#@loader_path/../lib/}" ]] || {
+          echo "error: btxd needs $ref, and the source has no such file." >&2
+          echo "       Stage the btxd-macos.yml artifact, which carries lib/Python.framework." >&2
+          exit 1; } ;;
+      *)
+        echo "error: btxd loads Python from outside the package: $ref" >&2
+        echo "       Run upstream's scripts/release/bundle_macos_python_runtime.py on the" >&2
+        echo "       build first, or stage the btxd-macos.yml artifact, which has done so." >&2
+        exit 1 ;;
+    esac
+  done <<<"$PY_REFS"
+fi
 
 if [[ -n "$EXPECT" ]] && ! "$SRC_BIN/btxd" --version 2>/dev/null | grep -q "$EXPECT"; then
   echo "error: btxd is not $EXPECT (reports: $("$SRC_BIN/btxd" --version 2>&1 | head -1))" >&2
@@ -98,6 +129,15 @@ if [[ -d "$SRC_ROOT/libexec" ]]; then
   echo "==> carried libexec/ ($(ls "$DEST/libexec" | tr '\n' ' '))"
 fi
 
+# Carry the embedded Python runtime when the source has one (0.34.16 on, as
+# upstream's bundler lays it out). Whole and unchanged: its files are already
+# signed and already point at each other, and btxd reaches it from bin/ as
+# @loader_path/../lib/Python.framework.
+if [[ -d "$SRC_ROOT/lib/Python.framework" ]]; then
+  mkdir -p "$DEST/lib"
+  cp -R "$SRC_ROOT/lib/Python.framework" "$DEST/lib/"
+  echo "==> carried lib/Python.framework ($(du -sh "$DEST/lib/Python.framework" | cut -f1), $(find "$DEST/lib/Python.framework" -type f | wc -l | tr -d ' ') files)"
+fi
 # ── Vendor the transitive Homebrew closure ─────────────────────────────────
 # A clean user Mac has no Homebrew. Same fixed-point walk as stage-node-pkg.sh:
 # transitive matters (a vendored dylib can itself pull another). Binaries and

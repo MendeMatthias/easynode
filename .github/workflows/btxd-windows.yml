@@ -60,8 +60,8 @@ name: Build Windows btxd (mingw cross, smoked on Windows)
 # The default is the commit NODE_RELEASE_COMMIT names in
 # apps/node/src-tauri/src/commands.rs, spelled out here because this workflow
 # checks out btxchain/btx, not easynode, and so cannot read engine-pin.sh the
-# way btxd-linux.yml and btxd-macos.yml do. It MOVES WITH THAT CONSTANT and
-# nothing checks that it did, so read commands.rs before dispatching blank.
+# way btxd-linux.yml and btxd-macos.yml do. It MOVES WITH THAT CONSTANT, which a
+# test in commands.rs now checks (it once moved without the fallback below).
 #
 # It sat on 1e51f0d1 (pr/0.33.3-network-stability) from 2026-08-12 until
 # 2026-09-15, three engines behind what the app installed, so a blank dispatch
@@ -70,10 +70,12 @@ name: Build Windows btxd (mingw cross, smoked on Windows)
 # 0.34 .. 0.34.4 engines; 0.34.5 and later allow a degraded start, which
 # scripts/check-engine-fleet-ready.sh verifies per pin.
 #
-# 074dac16 is upstream's final v0.34.16 (GitHub "Latest" since 2026-11-15;
-# upstream moved the tag there from d27530af, one more reason to name the
-# commit). Before that it was 476f3f23 (v0.34.15), 5f32c4c4 (v0.34.12),
-# 84b998b4 (v0.34.9) and 3013c2c2 (v0.34.6). A SHA rather than the tag name so
+# 6a971bc6 is upstream's final v0.34.18 (GitHub "Latest" since 2026-12-15;
+# upstream moved the tag there from 12d49e6a, one more reason to name the
+# commit). Before that it was 074dac16 (v0.34.16), 476f3f23 (v0.34.15),
+# 5f32c4c4 (v0.34.12), 84b998b4 (v0.34.9) and 3013c2c2 (v0.34.6). Both this
+# default and the BTXCHAIN_REF fallback below must name it; the app crate's
+# test the_windows_engine_build_defaults_to_the_shipped_commit checks that. A SHA rather than the tag name so
 # the artifact is named for the commit, which is what node-win-installer.yml's
 # identity check needs.
 on:
@@ -82,7 +84,7 @@ on:
       btxchain_ref:
         description: "btxchain/btx ref to build (default = NODE_RELEASE_COMMIT)"
         required: false
-        default: "074dac167c26c1e091198f691ed5727817dba88a"
+        default: "6a971bc6190155bb3204bcf7fdac9389916c31a4"
   # Self-service trigger. This workflow is dispatch-only, which means a 50 minute
   # build that everything else pins against can only start from a browser, and a
   # release stalls whenever nobody is at a keyboard. Scoped to a throwaway branch
@@ -98,7 +100,7 @@ permissions:
 # fallback there. That is how a build ends up producing an artifact nobody can
 # ship. Every consumer below reads BTXCHAIN_REF instead.
 env:
-  BTXCHAIN_REF: ${{ inputs.btxchain_ref || '074dac167c26c1e091198f691ed5727817dba88a' }}
+  BTXCHAIN_REF: ${{ inputs.btxchain_ref || '6a971bc6190155bb3204bcf7fdac9389916c31a4' }}
   # The CPython a 0.34.16+ btxd embeds. 3.14 is the line upstream's own Linux
   # archive bundles, and python.org still publishes Windows binaries for it
   # (3.12 stopped at 3.12.10, so it would ship without security fixes).
@@ -245,12 +247,12 @@ jobs:
           # pycparser are what it imports. Hashes are PyPI's for the win_amd64
           # (cffi: cp314) files; --require-hashes refuses anything else.
           want=$(sed -n 's/^cryptography==//p' "$GITHUB_WORKSPACE/btx/contrib/swapnet/requirements-tested-runtime.txt")
-          if [ "$want" != "46.0.4" ]; then
-            echo "::error::upstream now tests cryptography==$want, this workflow pins 46.0.4. Move the pin and its hash."
+          if [ "$want" != "51.0.1" ]; then
+            echo "::error::upstream now tests cryptography==$want, this workflow pins 51.0.1. Move the pin and its hash."
             exit 1
           fi
           {
-            echo "cryptography==46.0.4 --hash=sha256:6225d3ebe26a55dbc8ead5ad1265c0403552a63336499564675b29eb3184c09b"
+            echo "cryptography==51.0.1 --hash=sha256:4cff43c6fde29acf0466adca952a9be5832e08fc4486d2e2bc500578b15c4854"
             echo "cffi==2.1.1 --hash=sha256:3222ba5d678f80a030e6afbcc33dc1ae5cb45facabb61cee2c7016b8432fde48"
             echo "pycparser==3.12 --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"
           } > requirements-win.txt
@@ -806,6 +808,40 @@ jobs:
             Write-Host "embedded CPython is running inside btxd, loaded from $binDir only"
           }
 
+          # From v0.34.18 SwapNet's private storage refuses files owned by
+          # anyone but the token's user (contrib/swapnet/swapnet/private_storage.py,
+          # VAULT_PERMISSIONS). An ELEVATED token creates files owned by the
+          # Administrators group, so on GitHub's runner, which runs elevated,
+          # -swapnet=1 stops at init with exactly that code. A per-user install
+          # runs unelevated, where the check passes (measured on a real Windows
+          # 11 desktop). The refusal is raised by the worker's own Python, so
+          # reaching it proves the embedded runtime started and imported its
+          # modules from the package; anything else is still a failure.
+          $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "elevated token: $elevated"
+
+          function Invoke-SwapnetOn($binDir, [string]$datadir) {
+            $script:node = Start-Node $binDir $datadir @("-swapnet=1")
+            if ($elevated) {
+              if (-not $script:node.WaitForExit(180000)) {
+                Stop-Process -Id $script:node.Id -Force -ErrorAction SilentlyContinue
+                Show-Log $datadir
+                throw "elevated -swapnet=1: btxd neither refused SwapNet nor stopped in 180 s"
+              }
+              $log = Get-Content (Join-Path $datadir "regtest\debug.log") -Raw
+              if ($log -notmatch "SwapNet: startup failed \(SwapNet engine error: Host initialization \(SwapError\) VAULT_PERMISSIONS\)") {
+                Show-Log $datadir
+                throw "elevated -swapnet=1 failed, and not with the known VAULT_PERMISSIONS owner check"
+              }
+              if ($log -match "Python initialization failed") { Show-Log $datadir; throw "the embedded Python did not initialize" }
+              Write-Host "elevated token: SwapNet's Python worker ran and refused with VAULT_PERMISSIONS (upstream owner check), as expected here"
+              return
+            }
+            Wait-Rpc $script:node $binDir $datadir
+            Assert-EmbeddedRuntime $script:node $binDir $datadir
+            Stop-Node $script:node $binDir $datadir
+          }
+
           function Invoke-Case([string]$title, [scriptblock]$body) {
             Write-Host ""
             Write-Host "================ $title"
@@ -863,10 +899,7 @@ jobs:
             Copy-Item -Recurse $pkg $odd
             $bin2 = Join-Path $odd "bin"
             $dd = Join-Path $odd "data"
-            $script:node = Start-Node $bin2 $dd @("-swapnet=1")
-            Wait-Rpc $script:node $bin2 $dd
-            Assert-EmbeddedRuntime $script:node $bin2 $dd
-            Stop-Node $script:node $bin2 $dd
+            Invoke-SwapnetOn $bin2 $dd
           }
 
           # ---- Case 3: -swapnet=1 with another Python in the way.
@@ -876,10 +909,7 @@ jobs:
             $env:PYTHONPATH = "C:\does-not-exist"
             Write-Host "python on PATH: $((Get-Command python -ErrorAction SilentlyContinue).Source)"
             $dd = Join-Path $env:RUNNER_TEMP "btx-smoke-3"
-            $script:node = Start-Node $bin $dd @("-swapnet=1")
-            Wait-Rpc $script:node $bin $dd
-            Assert-EmbeddedRuntime $script:node $bin $dd
-            Stop-Node $script:node $bin $dd
+            Invoke-SwapnetOn $bin $dd
           }
 
           Write-Host ""

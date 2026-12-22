@@ -1088,18 +1088,24 @@ pub fn build_node_command(
     // flag changes nothing there. It is here for the engine after it: 0.34.17
     // flips the default to 1 (swapnet/node.cpp:179, :190 at v0.34.17), and a
     // `swapnet=1` in a conf or in the datadir's btx_rw.conf would turn it on
-    // under this app on any engine, where the command line outranks both. This
-    // app is a monetary node; it has no SwapNet policy, wallet binding or
-    // screen, so the runtime stays stopped until a release decides otherwise.
+    // under this app on any engine, where the command line outranks both. So
+    // the owner's switch in Settings is the only thing that turns it on under
+    // this app, through the folder's launch marker (`crate::swapnet`): on means
+    // `-swapnet=1` and the app's wallet, with SwapNet's own mode choice (only
+    // recovery is ever named, near an ML-DSA switch-off height), never a
+    // published URL or endpoint.
     //
     // Gated on the version in the install path, like -autoupdate above and
     // through the same parse: v0.34.15 and older do not register the option and
     // refuse an unknown argument at init, and the app launches the previous
     // engine when provisioning a new one fails.
     //
-    if node_has_swapnet(btxd) {
-        args.push("-swapnet=0".to_string());
-    }
+    args.extend(crate::swapnet::launch_args(
+        node_has_swapnet(btxd),
+        node_has_swapnet_mode(btxd),
+        node_has_swapnet_publish(btxd),
+        datadir,
+    ));
     // The model network ("the swarm"), which has no version to gate on: an
     // engine built with -DWITH_MODELNET=OFF leaves `-modelnet` unregistered
     // (init.cpp:652, inside `#ifdef ENABLE_MODELNET`) and refuses it as an
@@ -1425,7 +1431,7 @@ pub fn build_node_command(
             // (mirror_load_pending above), which pushes every key. Pushing a
             // key already pinned gets the engine's "Duplicate
             // -matmultrustedpubkey" refusal at init (init.cpp ~1591-1597).
-            let mut already_pinned = conf_pins(conf);
+            let mut already_pinned = conf_pins_with_includes(conf, datadir);
             already_pinned.extend(rw_conf_pins(&datadir.join("btx_rw.conf")));
             for pubkey in BTX_TRUSTED_ATTESTATION_PUBKEYS {
                 if !already_pinned
@@ -1487,7 +1493,7 @@ pub fn build_node_command(
         // the fleet, and pushing that same key again gets the engine's
         // "Duplicate -matmultrustedpubkey" refusal at init.
         if !mirror_here {
-            let mut already = conf_pins(conf);
+            let mut already = conf_pins_with_includes(conf, datadir);
             already.extend(rw_conf_pins(&datadir.join("btx_rw.conf")));
             already.extend(signing_key_self_pin(conf, datadir));
             args.extend(validating_snapshot_pin_args(
@@ -1560,6 +1566,202 @@ pub fn build_node_command(
         }
     }
     (program, args, envs)
+}
+
+/// The variables an AppImage's AppRun sets that must not reach the engine:
+/// each is a search path, and AppRun points it into the AppImage.
+const APPIMAGE_SEARCH_PATH_VARS: [&str; 3] = ["LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH"];
+
+/// What to change in the engine's environment when this app runs from an
+/// AppImage: for each variable, the value to set or `None` to remove it.
+/// Empty when `APPDIR` is unset or relative, i.e. outside an AppImage.
+///
+/// Why (measured 2026-12-05 on the 3060, easyNode 0.9.2, engine v0.34.16):
+/// linuxdeploy's AppRun exports `LD_LIBRARY_PATH` with ten directories inside
+/// `$APPDIR` and points `PYTHONHOME` and `PYTHONPATH` there too, and btxd
+/// inherits all of it, because the child's environment is never cleared (see
+/// `build_node_command`). `LD_LIBRARY_PATH` outranks btxd's RUNPATH
+/// (`$ORIGIN/lib`), so the live signer's btxd had mapped
+/// `$APPDIR/usr/lib/libpython3.14.so.1.0` and `$APPDIR/usr/lib/libsqlite3.so.0`
+/// instead of the engine's own copies. Today they are byte-identical, so
+/// nothing shows. Two things break all the same:
+///
+///   * SwapNet. Upstream's `src/swapnet/embed.cpp` (`PackagedPythonHome`)
+///     finds Python's standard library beside the libpython the loader
+///     actually picked. The AppImage has no `usr/lib/python3.14/`, so with
+///     `-swapnet=1` btxd stops at init. Every launch passes `-swapnet=0`
+///     today, so nothing ships broken; it is the blocker for switching
+///     SwapNet on (easynode#260).
+///   * The engine file check. A file missing from the engine's `bin/lib` is
+///     silently taken from the AppImage, so the loader never names it and
+///     `engine_files` never repairs it, and an engine whose libraries differ
+///     from the AppImage's runs on the wrong ones.
+///
+/// Only entries inside `$APPDIR` are dropped. An entry the person set before
+/// starting the app stays, so the override this module promises power users
+/// still works; a variable left with no entry is removed. The spawn calls this
+/// through `engine_search_path_env`, which also keeps such an entry behind the
+/// engine's own libraries.
+pub fn appimage_engine_env<I, K, V>(vars: I) -> Vec<(String, Option<String>)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(String, String)> = vars
+        .into_iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.as_ref().to_str()?.to_string(),
+                v.as_ref().to_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let get = |name: &str| {
+        vars.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    // `has_root`, not `is_absolute`: the same test on Linux, and it lets the
+    // unit tests run on the Windows and macOS CI, where `/tmp/app` has no
+    // drive and so is never "absolute".
+    let Some(appdir) = get("APPDIR").map(Path::new).filter(|p| p.has_root()) else {
+        return Vec::new();
+    };
+    // `/` would claim every path on the machine.
+    if appdir.parent().is_none() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for name in APPIMAGE_SEARCH_PATH_VARS {
+        let Some(value) = get(name) else { continue };
+        let kept: Vec<&str> = value
+            .split(':')
+            .filter(|e| !e.is_empty() && !Path::new(e).starts_with(appdir))
+            .collect();
+        let had = value.split(':').filter(|e| !e.is_empty()).count();
+        if kept.len() == had {
+            continue;
+        }
+        out.push((name.to_string(), (!kept.is_empty()).then(|| kept.join(":"))));
+    }
+    out
+}
+
+/// The dyld variables that make btxd load a library from somewhere other than
+/// the place its own load commands name. An engine that embeds Python (0.34.16
+/// on) carries `lib/Python.framework` and reaches it through `@loader_path`.
+///
+/// Measured 2026-12-05 on an M5, macOS 27.2.1, regtest, a CI build of
+/// release-0.34.18 at e9efdc52 packaged by upstream's
+/// `bundle_macos_python_runtime.py`:
+///
+///   * `DYLD_FRAMEWORK_PATH` naming a folder that holds another
+///     `Python.framework/Versions/3.14` (python.org installs one in
+///     `/Library/Frameworks`): btxd maps THAT `Python`, with `-swapnet=0` too.
+///     With `-swapnet=1` it stops at init, `SwapNet engine error: import
+///     (ModuleNotFoundError)`, exit 1, because that Python has no
+///     `cryptography`.
+///   * `DYLD_LIBRARY_PATH` naming a folder that holds `libssl.3.dylib` and
+///     `libcrypto.3.dylib` (Homebrew's `lib` does): the bundled `_ssl` and
+///     `_hashlib` map those instead of the engine's own, matched by file name.
+///   * `DYLD_FALLBACK_LIBRARY_PATH` changed nothing, so it is left alone: dyld
+///     reads it only for a library it did not find.
+///
+/// The two `DYLD_VERSIONED_*` variables override in the same way when the
+/// other copy is newer, so they go too. macOS itself drops all of these for a
+/// hardened-runtime process, which the engine of a notarized app is; an engine
+/// signed ad hoc is not one, and they reach it.
+pub const MACOS_DYLD_OVERRIDES: [&str; 4] = [
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_VERSIONED_FRAMEWORK_PATH",
+    "DYLD_VERSIONED_LIBRARY_PATH",
+];
+
+/// What to take out of the app's environment before btxd starts on macOS: each
+/// of [`MACOS_DYLD_OVERRIDES`] that is set. Empty when none is, which is every
+/// start from Finder or as a login item (the live child's environment holds no
+/// `DYLD_*`); they arrive only when the app is started from a shell that
+/// exports them. Same shape as [`engine_search_path_env`], so both spawn sites
+/// apply it the same way.
+pub fn macos_engine_env<I, K, V>(vars: I) -> Vec<(String, Option<String>)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let mut out: Vec<(String, Option<String>)> = vars
+        .into_iter()
+        .filter_map(|(k, _)| k.as_ref().to_str().map(str::to_string))
+        .filter(|k| MACOS_DYLD_OVERRIDES.contains(&k.as_str()))
+        .map(|k| (k, None))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The whole search-path fix for the engine's environment on Linux: the
+/// AppImage cleanup above, and then, when an `LD_LIBRARY_PATH` still reaches
+/// btxd, the engine's own `lib/` (beside `btxd`, what its RUNPATH
+/// `$ORIGIN/lib` names) put in front of it. Empty when nothing changes.
+///
+/// Why (measured 2026-12-05, AInode-build, regtest, engines v0.34.16 and
+/// release-0.34.18 at e9efdc52): an `LD_LIBRARY_PATH` the person set in their
+/// own profile outranks RUNPATH just as AppRun's does. With
+/// `/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu` in it, btxd mapped the
+/// system's `libevent_core` beside its own `libevent_extra` and died at init
+/// with `symbol lookup error: ... libevent_extra-2.1.so.7: undefined symbol:
+/// event_strlcpy_` (exit 127), on both engines and with `-swapnet=0`. With the
+/// engine's `lib/` first, both started, SwapNet included. A CUDA-style value
+/// (`/usr/local/cuda/lib64:/usr/lib/wsl/lib`) never broke anything and still
+/// reaches btxd, only behind the engine's own libraries. Nothing is added when
+/// no `LD_LIBRARY_PATH` reaches btxd: RUNPATH already does the job.
+pub fn engine_search_path_env<I, K, V>(btxd: &Path, vars: I) -> Vec<(String, Option<String>)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = vars
+        .into_iter()
+        .map(|(k, v)| (k.as_ref().to_os_string(), v.as_ref().to_os_string()))
+        .collect();
+    let mut out = appimage_engine_env(vars.iter().map(|(k, v)| (k, v)));
+    let ld = match out.iter().find(|(k, _)| k == "LD_LIBRARY_PATH") {
+        Some((_, v)) => v.clone(),
+        None => vars
+            .iter()
+            .find(|(k, _)| k == "LD_LIBRARY_PATH")
+            .and_then(|(_, v)| v.to_str().map(str::to_string)),
+    };
+    let Some(ld) = ld.filter(|v| v.split(':').any(|e| !e.is_empty())) else {
+        return out;
+    };
+    // Built with '/' rather than `Path::join`, so the unit tests read the same
+    // on the Windows CI; the spawn this serves is Linux-only.
+    let Some(dir) = btxd
+        .parent()
+        .filter(|d| d.has_root())
+        .and_then(|d| d.to_str())
+    else {
+        return out;
+    };
+    let lib = format!("{}/lib", dir.trim_end_matches('/'));
+    let rest = ld
+        .split(':')
+        .filter(|e| !e.is_empty() && Path::new(e) != Path::new(&lib));
+    let value = std::iter::once(lib.as_str())
+        .chain(rest)
+        .collect::<Vec<_>>()
+        .join(":");
+    if value == ld {
+        return out;
+    }
+    out.retain(|(k, _)| k != "LD_LIBRARY_PATH");
+    out.push(("LD_LIBRARY_PATH".to_string(), Some(value)));
+    out
 }
 
 /// Extract the BTX release tag (e.g. `v0.31.0`) from a btxd install path laid out
@@ -1691,13 +1893,48 @@ fn node_has_reorg_policy(btxd: &Path) -> bool {
     (major, minor, patch) >= (0, 34, 12)
 }
 
+/// Whether the btxd at `path` has `-swapnetmode`, i.e. is v0.34.17 or newer
+/// (swapnet/node.cpp at d442b682; 0.34.16 registers only `-swapnet`,
+/// `-swapnetwallet` and `-swapnetowner`). Fails safe to `false` like
+/// [`node_has_swapnet`]: an engine without it refuses the unknown argument.
+pub fn node_has_swapnet_mode(btxd: &Path) -> bool {
+    let Some(tag) = release_tag_from_btxd_path(btxd) else {
+        return false;
+    };
+    let Some(v) = parse_tag_version(&tag) else {
+        return false;
+    };
+    let major = v.first().copied().unwrap_or(0);
+    let minor = v.get(1).copied().unwrap_or(0);
+    let patch = v.get(2).copied().unwrap_or(0);
+    (major, minor, patch) >= (0, 34, 17)
+}
+
+/// Whether the btxd at `path` has `-swapneturl` and `-swapnetendpoint`, i.e.
+/// is v0.34.18 or newer (swapnet/node.cpp:249-250 at 6a971bc6; v0.34.17
+/// registers only `-swapnet`, `-swapnetmode`, `-swapnetwallet` and
+/// `-swapnetowner`). Fails safe to `false`: an older engine refuses the
+/// unknown argument.
+pub fn node_has_swapnet_publish(btxd: &Path) -> bool {
+    let Some(tag) = release_tag_from_btxd_path(btxd) else {
+        return false;
+    };
+    let Some(v) = parse_tag_version(&tag) else {
+        return false;
+    };
+    let major = v.first().copied().unwrap_or(0);
+    let minor = v.get(1).copied().unwrap_or(0);
+    let patch = v.get(2).copied().unwrap_or(0);
+    (major, minor, patch) >= (0, 34, 18)
+}
+
 /// Whether the btxd at `path` has `-swapnet`, i.e. is v0.34.16 or newer.
 /// v0.34.16 added it (swapnet/node.cpp:96, registered from init.cpp:620 on
 /// every build) with a default of 0; 0.34.17 defaults it to 1. Older engines
 /// reject the unknown argument FATALLY, so this fails safe to `false` for any
 /// older, unknown or tag-less path, like the gates above, and reads the
 /// version through the same `parse_tag_version` they do.
-fn node_has_swapnet(btxd: &Path) -> bool {
+pub fn node_has_swapnet(btxd: &Path) -> bool {
     let Some(tag) = release_tag_from_btxd_path(btxd) else {
         return false;
     };
@@ -2790,7 +3027,7 @@ pub fn signing_key_self_pin(conf: &Path, datadir: &Path) -> Option<String> {
     };
     let wif = std::fs::read_to_string(key_path).ok()?;
     let pubkey = crate::signer::wif_to_pubkey_hex(&wif).ok()?;
-    let mut already_pinned = conf_pins(conf);
+    let mut already_pinned = conf_pins_with_includes(conf, datadir);
     already_pinned.extend(rw_conf_pins(&datadir.join("btx_rw.conf")));
     let already_pinned = already_pinned
         .iter()
@@ -2810,8 +3047,9 @@ pub fn signing_key_self_pin(conf: &Path, datadir: &Path) -> Option<String> {
 /// comes before the first `.`. Mainnet reads the default section and
 /// `main`, so a pin under `[main]` or with the `main.` prefix counts, and
 /// one under `[test]`, `[regtest]` or with their prefix does not.
-/// `includeconf` is not followed: a pin listed only through an included file
-/// is not seen here. For `btx_rw.conf` ask [`rw_conf_pins`].
+/// `includeconf` is not followed here: the launch asks
+/// [`conf_pins_with_includes`], which adds the included files' pins. For
+/// `btx_rw.conf` ask [`rw_conf_pins`].
 pub fn conf_pins(conf: &Path) -> Vec<String> {
     pins_read(conf, false)
 }
@@ -2822,6 +3060,77 @@ pub fn conf_pins(conf: &Path) -> Vec<String> {
 /// section, or with any section prefix, applies on mainnet there.
 pub fn rw_conf_pins(rw_conf: &Path) -> Vec<String> {
     pins_read(rw_conf, true)
+}
+
+/// [`conf_pins`] plus the pins of every file `conf` includes
+/// ([`included_confs`]), each once. The engine reads an included file as
+/// part of the conf, sections and all, and merges its list settings into
+/// the same list as the conf's and the command line's
+/// (`common/config.cpp` `ReadConfigFiles` at `6a971bc6`), so a key an
+/// included file pins is already pinned: pushing it again on the command
+/// line gets the "Duplicate -matmultrustedpubkey" refusal at init.
+///
+/// Each file is read on its own, the same as `pins_read` documents for
+/// the conf and `btx_rw.conf`: a negation in an included file is not
+/// applied to the pins the conf listed before it. That can only count a
+/// key as pinned that the engine dropped (a missing pin), never push one
+/// twice.
+pub fn conf_pins_with_includes(conf: &Path, datadir: &Path) -> Vec<String> {
+    let mut pins = conf_pins(conf);
+    for included in included_confs(conf, datadir) {
+        for pin in pins_read(&included, false) {
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+        }
+    }
+    pins
+}
+
+/// The files `conf` names with `includeconf=`, which the engine reads as
+/// part of it (`common/config.cpp` `ReadConfigFiles`, at `6a971bc6`). Only
+/// the conf given with `-conf` names them: the engine ignores an
+/// `includeconf` inside an included file (it only warns) and never reads one
+/// from `btx_rw.conf`, so neither is followed here. A relative name is taken
+/// from `datadir` (`AbsPathForConfigVal(.., net_specific=false)`), an
+/// absolute one as it stands.
+///
+/// A line is cut at the first `#` and trimmed; `[name]` headers are skipped;
+/// a line is split at the first `=`, both halves trimmed; any `section.`
+/// prefix is dropped; an empty value names nothing. The engine follows only
+/// the default section and the chain's, and drops names listed before a
+/// `noincludeconf`. This follows every section and ignores the negation, so a
+/// check that walks these files sees at least what the engine reads.
+pub fn included_confs(conf: &Path, datadir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(conf) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let name = name.rsplit('.').next().unwrap_or(name);
+        let value = value.trim();
+        if name != "includeconf" || value.is_empty() {
+            continue;
+        }
+        let named = Path::new(value);
+        let path = if named.is_absolute() {
+            named.to_path_buf()
+        } else {
+            datadir.join(named)
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// The engine's `InterpretBool` (`common/args.cpp:65-70` at `84b998b4`),
@@ -3146,16 +3455,61 @@ pub fn mirror_load_wanted(
         && !operator_forbids_mirror
 }
 
-/// macOS SIGKILLs a downloaded binary with "Code Signature Invalid" at exec when
-/// a release-signed app spawns it and the kernel rejects the binary's existing
-/// signature (the BTX binaries ship ad-hoc-signed from upstream CI; that signing
-/// context is not trusted at exec under a non-dev parent). Re-signing the binary
-/// ad-hoc on THIS machine produces a signature the kernel accepts, so the spawned
-/// btxd is not killed. Idempotent + best-effort: a failure is logged, not fatal
-/// (the spawn surfaces any real problem). No-op off macOS, where this doesn't apply.
+/// Does the file carry a signature somebody put there on purpose, and is it
+/// intact? macOS only.
+///
+/// `codesign --verify` answers "intact": every page of the file matches its
+/// signature, and the certificate, when there is one, is one this Mac trusts.
+/// It does not ask the network.
+///
+/// The one intact signature that does not count is the linker's own
+/// (`linker-signed`). Every arm64 link gets it, so it says that nobody has
+/// signed the file yet: a self-built btxd straight out of its build folder.
 #[cfg(target_os = "macos")]
-pub fn ensure_adhoc_signed(path: &Path, datadir: &Path) {
+fn has_a_signature_to_keep(path: &Path) -> bool {
+    let codesign = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    if codesign(&["--verify"]).is_none() {
+        return false;
+    }
+    // `codesign --display` writes its report to stderr. Only the line with the
+    // flags is read: the report also names the file's path.
+    codesign(&["--display", "--verbose=2"]).is_some_and(|o| {
+        !String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .any(|l| l.starts_with("CodeDirectory ") && l.contains("linker-signed"))
+    })
+}
+
+/// Make sure the kernel accepts the file at exec: keep the signature it has,
+/// or sign it ad hoc on this machine when it has none that is worth keeping
+/// ([`has_a_signature_to_keep`]).
+///
+/// WHY SIGN AT ALL. macOS SIGKILLs a binary with "Code Signature Invalid" at
+/// exec when its signature is missing or does not match the file, which is
+/// what a self-built or a patched engine looks like. An ad-hoc signature made
+/// here is one the kernel accepts.
+///
+/// WHY A GOOD SIGNATURE IS LEFT ALONE. Until 0.10.1 this signed btxd and
+/// btx-cli again on every start and every install, whatever they carried. In a
+/// notarized app they carry the Developer ID signature with the hardened
+/// runtime, and `codesign --force --sign -` replaces both: the engine that
+/// then runs is not the one Apple checked.
+///
+/// Best effort: a failure is logged, not fatal (the spawn surfaces any real
+/// problem). No-op off macOS, where this doesn't apply.
+#[cfg(target_os = "macos")]
+pub fn ensure_signed(path: &Path, datadir: &Path) {
     use std::io::Write;
+    if has_a_signature_to_keep(path) {
+        return;
+    }
     let problem = match std::process::Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
         .arg(path)
@@ -3186,7 +3540,7 @@ pub fn ensure_adhoc_signed(path: &Path, datadir: &Path) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ensure_adhoc_signed(_path: &Path, _datadir: &Path) {}
+pub fn ensure_signed(_path: &Path, _datadir: &Path) {}
 
 /// Returns the path of the pidfile EasyBTX writes into `datadir`.
 /// Pure helper — testable without touching the filesystem.
@@ -4481,17 +4835,34 @@ impl NodeController {
         // Detect + clear any orphaned daemon from a previous run.
         Self::stop_stale(datadir, btx_cli, Some(conf).filter(|c| c.is_file())).await;
 
-        // macOS rejects the upstream binaries' signature at exec and SIGKILLs
-        // them ("Code Signature Invalid") when our release app spawns them.
-        // Re-sign ad-hoc on this machine first so btxd/btx-cli actually launch.
-        ensure_adhoc_signed(btxd, datadir);
-        ensure_adhoc_signed(btx_cli, datadir);
+        // macOS SIGKILLs a binary whose signature is missing or broken ("Code
+        // Signature Invalid"). Sign those ad hoc first so btxd and btx-cli
+        // actually launch; a good signature, a release's Developer ID one
+        // above all, stays as it is.
+        ensure_signed(btxd, datadir);
+        ensure_signed(btx_cli, datadir);
 
         let (prog, args, envs) = build_node_command(btxd, datadir, conf, backend);
         let mut cmd = Command::new(&prog);
         cmd.args(&args);
         for (k, v) in &envs {
             cmd.env(k, v);
+        }
+        // Inside an AppImage, take AppRun's search paths back out, and keep any
+        // LD_LIBRARY_PATH that still reaches btxd behind the engine's own lib/,
+        // so btxd loads its own libraries and Python (`engine_search_path_env`).
+        #[cfg(target_os = "linux")]
+        for (k, v) in engine_search_path_env(btxd, std::env::vars_os()) {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            };
+        }
+        // On a Mac, keep a person's dyld override paths away from btxd, so it
+        // loads the Python and OpenSSL its package carries (`macos_engine_env`).
+        #[cfg(target_os = "macos")]
+        for (k, _) in macos_engine_env(std::env::vars_os()) {
+            cmd.env_remove(k);
         }
         // Never flash a console window on Windows for the daemon. Compiled out on
         // macOS (the only platform that currently runs btxd), so solo is unchanged.
@@ -5048,6 +5419,121 @@ mod tests {
     // is the discriminator that keeps the node app from bouncing a node that
     // a live app is actively supervising (which would fight that app's own
     // recovery restarts).
+
+    /// `codesign` on a file, for the signature tests: did it work, and what
+    /// did it say.
+    #[cfg(target_os = "macos")]
+    fn codesign(args: &[&str], path: &Path) -> (bool, String) {
+        let o = std::process::Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    /// A copy of a small Mach-O program that macOS ships, so it starts out
+    /// signed with a certificate (Apple's).
+    #[cfg(target_os = "macos")]
+    fn certificate_signed_program(dir: &Path) -> PathBuf {
+        let p = dir.join("btxd");
+        std::fs::write(&p, std::fs::read("/usr/bin/true").unwrap()).unwrap();
+        assert!(codesign(&["--verify"], &p).0, "the premise: it is intact");
+        p
+    }
+
+    /// THE NOTARIZED ENGINE KEEPS ITS SIGNATURE. A start and an install used
+    /// to sign btxd again ad hoc whatever it carried, which takes a Developer
+    /// ID signature and the hardened runtime off.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_certificate_signature_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = certificate_signed_program(tmp.path());
+        let before = std::fs::read(&p).unwrap();
+        ensure_signed(&p, tmp.path());
+        assert!(std::fs::read(&p).unwrap() == before, "the file was changed");
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(!report.contains("adhoc"), "{report}");
+    }
+
+    /// The same for an ad-hoc signature made on purpose, the hardened runtime
+    /// flag included, so a test build runs as it was signed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_deliberate_ad_hoc_signature_keeps_its_hardened_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = certificate_signed_program(tmp.path());
+        assert!(codesign(&["--force", "--options", "runtime", "--sign", "-"], &p).0);
+        let before = std::fs::read(&p).unwrap();
+        ensure_signed(&p, tmp.path());
+        assert!(std::fs::read(&p).unwrap() == before, "the file was changed");
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(report.contains("(adhoc,runtime)"), "{report}");
+    }
+
+    /// What signing was added for still happens: a file with no signature, and
+    /// one whose bytes no longer match it, leave with one the kernel accepts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_or_broken_signature_is_replaced_by_an_ad_hoc_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = certificate_signed_program(tmp.path());
+        assert!(codesign(&["--remove-signature"], &p).0);
+        assert!(!codesign(&["--verify"], &p).0, "the premise: unsigned");
+        ensure_signed(&p, tmp.path());
+        assert!(codesign(&["--verify"], &p).0);
+
+        // A text in the program, changed after it was signed. A text, not just
+        // any byte: a changed load command makes a file nobody can sign. The
+        // program is this test's own, so the text is certain to be in it.
+        let text = std::hint::black_box("easybtx: the text this test changes").as_bytes();
+        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let p = tmp.path().join("btx-cli");
+        std::fs::write(&p, &bytes).unwrap();
+        ensure_signed(&p, tmp.path());
+        bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(text.len()).position(|w| w == text).unwrap();
+        bytes[at] ^= 0x20;
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(!codesign(&["--verify"], &p).0, "the premise: broken");
+        ensure_signed(&p, tmp.path());
+        assert!(codesign(&["--verify"], &p).0);
+        assert!(!tmp.path().join("easybtx-codesign.log").exists());
+    }
+
+    /// A self-built engine carries the linker's signature and nothing else.
+    /// It is signed here once, as before, and then left alone. The test
+    /// program itself is such a file.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_self_built_engine_is_signed_once_and_then_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("btxd");
+        std::fs::copy(std::env::current_exe().unwrap(), &p).unwrap();
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(report.contains("linker-signed"), "the premise: {report}");
+        ensure_signed(&p, tmp.path());
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(!report.contains("linker-signed"), "{report}");
+        let once = std::fs::metadata(&p).unwrap();
+        ensure_signed(&p, tmp.path());
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), once.ino());
+    }
+
+    /// A file codesign cannot sign is reported where the start error points.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_cannot_be_signed_is_logged() {
+        let tmp = tempfile::tempdir().unwrap();
+        ensure_signed(&tmp.path().join("not-there"), tmp.path());
+        let log = std::fs::read_to_string(tmp.path().join("easybtx-codesign.log")).unwrap();
+        assert!(log.contains("not-there"), "{log}");
+    }
 
     #[test]
     fn holder_reparented_to_init_is_orphaned() {
@@ -5873,7 +6359,7 @@ mod tests {
     async fn a_stop_request_that_does_not_arrive_is_made_again_with_sigterm() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let mut controller = start_shim(tmp.path(), &term_recording_node(tmp.path())).await;
+        let mut controller = start_term_recording_node(tmp.path()).await;
         let cli = tmp.path().join("btx-cli-refused");
         let args_file = tmp.path().join("cli-args");
         std::fs::write(
@@ -5992,7 +6478,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_stop_request_is_made_again_over_rpc_on_the_conf_port() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut controller = start_shim(tmp.path(), &term_recording_node(tmp.path())).await;
+        let mut controller = start_term_recording_node(tmp.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // `start_shim` launched with this conf; the port moves after the
@@ -6089,32 +6575,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_stale_names_the_launch_conf() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        // A stale daemon whose name is btxd (a script's comm is its file
-        // name), recorded in the pidfile.
-        let shim = tmp.path().join("btxd");
-        std::fs::write(&shim, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut stale = None;
-        for _ in 0..EXEC_RETRIES {
-            match std::process::Command::new(&shim).spawn() {
-                Ok(c) => {
-                    stale = Some(c);
-                    break;
-                }
-                Err(_) => std::thread::sleep(EXEC_RETRY_WAIT),
-            }
-        }
-        let mut stale = stale.expect("stale daemon spawn");
-        std::fs::write(pidfile_path(tmp.path()), stale.id().to_string()).unwrap();
+        // A stale daemon whose name is btxd, recorded in the pidfile. A real
+        // binary, not a shell script: `ps -o comm=` names a script `btxd` on
+        // Linux but `/bin/sh` on macOS, where this test then never reached
+        // btx-cli (measured 2026-12-05).
+        let mut stale = spawn_a_process_named_btxd(tmp.path());
+        let stale_pid = stale.id().expect("the stand-in's pid");
+        std::fs::write(pidfile_path(tmp.path()), stale_pid.to_string()).unwrap();
         let args_file = tmp.path().join("cli-args");
         let cli = refusing_cli(tmp.path(), &args_file);
         let conf = tmp.path().join("launch.conf");
         std::fs::write(&conf, "rpcport=19558\n").unwrap();
         NodeController::stop_stale(tmp.path(), &cli, Some(&conf)).await;
-        let _ = stale.kill();
-        let _ = stale.wait();
+        let _ = stale.kill().await;
         if let Ok(args) = std::fs::read_to_string(&args_file) {
             assert!(
                 args.contains(&format!("-conf={}", conf.display())),
@@ -6147,10 +6621,27 @@ mod tests {
     #[cfg(unix)]
     fn term_recording_node(dir: &std::path::Path) -> String {
         format!(
-            "trap 'echo term > {d}/got-term; exit 0' TERM\n\
+            "trap 'echo term > {d}/got-term; exit 0' TERM\n: > {d}/node-ready\n\
              while [ ! -e {d}/stop-asked ]; do sleep 0.2; done\nexit 0",
             d = dir.display()
         )
+    }
+
+    /// Starts [`term_recording_node`] and waits until its TERM trap is set.
+    /// `start` returns as soon as the shell exists; a SIGTERM that arrives
+    /// before the shell has read its `trap` line ends it the default way and
+    /// leaves no `got-term`. With the whole suite running in parallel on a
+    /// Mac that happened in 2 runs of 6 (measured 2026-12-05).
+    #[cfg(unix)]
+    async fn start_term_recording_node(dir: &std::path::Path) -> NodeController {
+        let controller = start_shim(dir, &term_recording_node(dir)).await;
+        for _ in 0..200 {
+            if dir.join("node-ready").exists() {
+                return controller;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the stand-in node never set its TERM trap");
     }
 
     /// The negative: a stop request that arrives (btx-cli exits 0) is the
@@ -6160,7 +6651,7 @@ mod tests {
     async fn a_stop_request_that_arrives_sends_no_signal() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let mut controller = start_shim(tmp.path(), &term_recording_node(tmp.path())).await;
+        let mut controller = start_term_recording_node(tmp.path()).await;
         let cli = tmp.path().join("btx-cli-ok");
         std::fs::write(
             &cli,
@@ -6764,6 +7255,222 @@ consensus-validator service.";
         assert!(launch_failure_hint(both)
             .unwrap()
             .contains("another node is already running"));
+    }
+
+    /// The environment easyNode 0.9.2's AppRun gave the live btxd on the 3060
+    /// (2026-12-05), with the extraction folder shortened.
+    fn apprun_env(appdir: &str) -> Vec<(String, String)> {
+        let ld = [
+            "usr/lib/",
+            "usr/lib/i386-linux-gnu/",
+            "usr/lib/x86_64-linux-gnu/",
+            "usr/lib32/",
+            "usr/lib64/",
+            "lib/",
+            "lib/i386-linux-gnu/",
+            "lib/x86_64-linux-gnu/",
+            "lib32/",
+            "lib64/",
+        ]
+        .iter()
+        .map(|e| format!("{appdir}/{e}"))
+        .collect::<Vec<_>>()
+        .join(":");
+        vec![
+            ("APPDIR".into(), appdir.into()),
+            ("LD_LIBRARY_PATH".into(), ld),
+            ("PYTHONHOME".into(), format!("{appdir}/usr/")),
+            (
+                "PYTHONPATH".into(),
+                format!("{appdir}/usr/share/pyshared/:"),
+            ),
+            ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+            ("BTX_MATMUL_BACKEND".into(), "cuda".into()),
+        ]
+    }
+
+    #[test]
+    fn outside_an_appimage_the_engine_environment_is_left_alone() {
+        let env = vec![
+            ("LD_LIBRARY_PATH".to_string(), "/opt/cuda/lib64".to_string()),
+            ("PYTHONHOME".to_string(), "/usr".to_string()),
+        ];
+        assert!(appimage_engine_env(env).is_empty());
+    }
+
+    #[test]
+    fn apprun_search_paths_do_not_reach_the_engine() {
+        let fix = appimage_engine_env(apprun_env("/tmp/appimage_extracted_9e8bbd6a"));
+        assert_eq!(
+            fix,
+            vec![
+                ("LD_LIBRARY_PATH".to_string(), None),
+                ("PYTHONHOME".to_string(), None),
+                ("PYTHONPATH".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_entry_the_person_set_survives_the_appimage_cleanup() {
+        let mut env = apprun_env("/tmp/.mount_BTX-Nabc");
+        env[1].1 = format!("/opt/mine/lib:{}:/usr/local/cuda/lib64", env[1].1);
+        let fix = appimage_engine_env(env);
+        assert_eq!(
+            fix[0],
+            (
+                "LD_LIBRARY_PATH".to_string(),
+                Some("/opt/mine/lib:/usr/local/cuda/lib64".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn appimage_cleanup_matches_whole_path_components_only() {
+        // A sibling folder that only shares a prefix is not inside APPDIR.
+        let env = vec![
+            ("APPDIR".to_string(), "/tmp/app".to_string()),
+            (
+                "LD_LIBRARY_PATH".to_string(),
+                "/tmp/app2/lib:/tmp/app/usr/lib".to_string(),
+            ),
+        ];
+        assert_eq!(
+            appimage_engine_env(env),
+            vec![(
+                "LD_LIBRARY_PATH".to_string(),
+                Some("/tmp/app2/lib".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unusable_appdir_changes_nothing() {
+        for appdir in ["", "relative/dir", "/"] {
+            let mut env = apprun_env("/tmp/x");
+            env[0].1 = appdir.to_string();
+            assert!(appimage_engine_env(env).is_empty(), "APPDIR={appdir:?}");
+        }
+    }
+
+    /// `start` is where btxd is spawned, `restart` comes back through it, and
+    /// the cleanup has to be applied there.
+    #[test]
+    fn the_engine_spawn_applies_the_appimage_cleanup() {
+        let src = include_str!("node.rs");
+        let start = src
+            .split("\n    pub async fn start(\n")
+            .nth(1)
+            .and_then(|s| s.split("\n    pub fn child_has_exited(").next())
+            .expect("NodeController::start");
+        assert!(start.contains("engine_search_path_env(btxd, std::env::vars_os())"));
+        assert!(start.find("engine_search_path_env").unwrap() < start.find("cmd.spawn()").unwrap());
+    }
+
+    #[test]
+    fn macos_engine_env_drops_the_dyld_override_paths_and_nothing_else() {
+        let env = [
+            ("HOME", "/Users/u"),
+            ("PATH", "/usr/bin:/bin"),
+            ("DYLD_FRAMEWORK_PATH", "/Library/Frameworks"),
+            ("DYLD_LIBRARY_PATH", "/opt/homebrew/lib"),
+            ("DYLD_VERSIONED_LIBRARY_PATH", "/opt/x"),
+            ("DYLD_VERSIONED_FRAMEWORK_PATH", "/opt/y"),
+            // Measured harmless, and a person's own choice: both stay.
+            ("DYLD_FALLBACK_LIBRARY_PATH", "/opt/homebrew/lib"),
+            ("DYLD_INSERT_LIBRARIES", "/opt/z.dylib"),
+            ("BTX_MATMUL_BACKEND", "metal"),
+        ];
+        assert_eq!(
+            macos_engine_env(env),
+            vec![
+                ("DYLD_FRAMEWORK_PATH".to_string(), None),
+                ("DYLD_LIBRARY_PATH".to_string(), None),
+                ("DYLD_VERSIONED_FRAMEWORK_PATH".to_string(), None),
+                ("DYLD_VERSIONED_LIBRARY_PATH".to_string(), None),
+            ]
+        );
+    }
+
+    /// The environment the live child had on 2026-12-05, started by launchd.
+    #[test]
+    fn macos_engine_env_changes_nothing_for_a_finder_start() {
+        let env = [
+            ("BTX_MATMUL_BACKEND", "metal"),
+            ("HOME", "/Users/u"),
+            ("LOGNAME", "u"),
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            ("SHELL", "/bin/zsh"),
+            ("TMPDIR", "/var/folders/x/T/"),
+            ("USER", "u"),
+            ("XPC_FLAGS", "0x0"),
+            ("XPC_SERVICE_NAME", "easyNode"),
+        ];
+        assert!(macos_engine_env(env).is_empty());
+        assert!(macos_engine_env(Vec::<(String, String)>::new()).is_empty());
+    }
+
+    /// Both places that run btxd must apply it before the process starts.
+    #[test]
+    fn the_engine_spawn_and_the_version_check_apply_the_macos_cleanup() {
+        let src = include_str!("node.rs");
+        let start = src
+            .split("\n    pub async fn start(\n")
+            .nth(1)
+            .and_then(|s| s.split("\n    pub fn child_has_exited(").next())
+            .expect("NodeController::start");
+        assert!(start.contains("macos_engine_env(std::env::vars_os())"));
+        assert!(start.find("macos_engine_env").unwrap() < start.find("cmd.spawn()").unwrap());
+        let installer = include_str!("installer.rs");
+        assert!(installer.contains("crate::node::macos_engine_env(std::env::vars_os())"));
+    }
+
+    const ENGINE_BTXD: &str = "/home/u/.local/btx/v0.34.16/linux-x86_64/bin/btxd";
+    const ENGINE_LIB: &str = "/home/u/.local/btx/v0.34.16/linux-x86_64/bin/lib";
+
+    #[test]
+    fn a_persons_library_path_goes_behind_the_engines_own_lib() {
+        let env = vec![(
+            "LD_LIBRARY_PATH".to_string(),
+            "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu".to_string(),
+        )];
+        assert_eq!(
+            engine_search_path_env(Path::new(ENGINE_BTXD), env),
+            vec![(
+                "LD_LIBRARY_PATH".to_string(),
+                Some(format!(
+                    "{ENGINE_LIB}:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
+                ))
+            )]
+        );
+    }
+
+    #[test]
+    fn with_no_library_path_the_engine_environment_is_left_alone() {
+        let btxd = Path::new(ENGINE_BTXD);
+        assert!(engine_search_path_env(btxd, Vec::<(String, String)>::new()).is_empty());
+        let empty = vec![("LD_LIBRARY_PATH".to_string(), "::".to_string())];
+        assert!(engine_search_path_env(btxd, empty).is_empty());
+        let first = vec![(
+            "LD_LIBRARY_PATH".to_string(),
+            format!("{ENGINE_LIB}:/opt/cuda/lib64"),
+        )];
+        assert!(engine_search_path_env(btxd, first).is_empty());
+    }
+
+    #[test]
+    fn inside_an_appimage_only_the_persons_entries_follow_the_engines_lib() {
+        let btxd = Path::new(ENGINE_BTXD);
+        let fix = engine_search_path_env(btxd, apprun_env("/tmp/.mount_BTX-Nabc"));
+        assert_eq!(fix[0], ("LD_LIBRARY_PATH".to_string(), None));
+        let mut env = apprun_env("/tmp/.mount_BTX-Nabc");
+        env[1].1 = format!("/opt/mine/lib:{}:{ENGINE_LIB}", env[1].1);
+        let fix = engine_search_path_env(btxd, env);
+        assert!(fix.contains(&(
+            "LD_LIBRARY_PATH".to_string(),
+            Some(format!("{ENGINE_LIB}:/opt/mine/lib"))
+        )));
+        assert!(fix.contains(&("PYTHONHOME".to_string(), None)));
     }
 
     /// Nothing recognised: quote the engine's own last error line instead of
@@ -9471,6 +10178,130 @@ matmul: metal runtime_probe_ok, selecting metal\n\
                 .iter()
                 .any(|a| a == &format!("-matmultrustedpubkey={leftover}")),
             "leftover already pinned by btx_rw.conf, pushed again: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file the conf names with `includeconf=` is read by the engine as
+    /// part of the conf, so its pins count as already pinned: one level
+    /// only, sections as in the conf, a missing file names nothing, and a key
+    /// both files pin comes back once.
+    #[test]
+    fn conf_pins_with_includes_reads_the_files_the_conf_includes() {
+        let dir = signed_snapshot_datadir("conf-pins-includes");
+        let k = |n: u8| format!("02{}", format!("{n:02x}").repeat(32));
+        let more = dir.join("elsewhere").join("more.conf");
+        std::fs::create_dir_all(more.parent().unwrap()).unwrap();
+        let conf = dir.join("faststart.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "matmultrustedpubkey={}\nincludeconf=pins.conf\nincludeconf=gone.conf\n[main]\nincludeconf = {} # note\n",
+                k(10),
+                more.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("pins.conf"),
+            format!(
+                "matmultrustedpubkey={}\nmatmultrustedpubkey={}\n[test]\nmatmultrustedpubkey={}\n",
+                k(10).to_ascii_uppercase(),
+                k(2),
+                k(9)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &more,
+            format!(
+                "main.matmultrustedpubkey={}\nincludeconf=deeper.conf\n",
+                k(3)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("deeper.conf"),
+            format!("matmultrustedpubkey={}\n", k(4)),
+        )
+        .unwrap();
+
+        assert_eq!(conf_pins(&conf), vec![k(10)], "the conf alone");
+        assert_eq!(
+            conf_pins_with_includes(&conf, &dir),
+            vec![k(10), k(2), k(3)],
+            "[test] is not mainnet's, deeper.conf is a nested include"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The launch counts an included file's pin as already pinned, on the
+    /// validating arm (a signed snapshot) and on the mirror arm alike, or
+    /// the engine refuses at init on "Duplicate -matmultrustedpubkey".
+    #[test]
+    fn a_key_an_included_conf_pins_is_not_repeated() {
+        let leftover = BTX_TRUSTED_ATTESTATION_PUBKEYS[0];
+        let btxd = Path::new("/x/btx/v0.34.9/lin/btxd");
+        for (tag, backend, mode) in [
+            ("include-pin-validating", Backend::Cuda, "consensus"),
+            ("include-pin-mirror", Backend::Cpu, "trusted"),
+        ] {
+            let dir = signed_snapshot_datadir(tag);
+            if mode == "consensus" {
+                std::fs::write(attested_snapshot_record(&dir), b"v2").unwrap();
+            }
+            let conf = dir.join("keyless.conf");
+            std::fs::write(&conf, "server=1\nincludeconf=pins.conf\n").unwrap();
+            std::fs::write(
+                dir.join("pins.conf"),
+                format!("matmultrustedpubkey={leftover}\n"),
+            )
+            .unwrap();
+            let (_, args, _) = build_node_command(btxd, &dir, &conf, backend);
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == &format!("-matmultrustedpubkey={leftover}")),
+                "{tag}: already pinned by pins.conf, pushed again: {args:?}"
+            );
+            for pubkey in BTX_TRUSTED_ATTESTATION_PUBKEYS {
+                if pubkey == leftover {
+                    continue;
+                }
+                assert!(
+                    args.iter()
+                        .any(|a| a == &format!("-matmultrustedpubkey={pubkey}")),
+                    "{tag}: the other keys still belong: {args:?}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The signer's own pin is left out when an included file already pins
+    /// that key, the same as for `btx_rw.conf`.
+    #[test]
+    fn a_signer_already_pinned_in_an_included_conf_is_not_pinned_again() {
+        let dir = signed_snapshot_datadir("self-pin-include");
+        let wif = crate::signer::generate_wif();
+        let pubkey = crate::signer::wif_to_pubkey_hex(&wif).unwrap();
+        std::fs::write(dir.join(crate::signer::SIGNER_KEY_FILE), format!("{wif}\n")).unwrap();
+        let conf = dir.join("signing.conf");
+        std::fs::write(
+            &conf,
+            "server=1\nmatmulattestationsignerkeyfile=attestation-signer.key\nincludeconf=pins.conf\n",
+        )
+        .unwrap();
+        assert_eq!(signing_key_self_pin(&conf, &dir), Some(pubkey.clone()));
+        std::fs::write(
+            dir.join("pins.conf"),
+            format!("matmultrustedpubkey={pubkey}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            signing_key_self_pin(&conf, &dir),
+            None,
+            "pins.conf already pins the signer's own key"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
