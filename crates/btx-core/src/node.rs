@@ -5487,10 +5487,17 @@ mod tests {
         ensure_signed(&p, tmp.path());
         assert!(codesign(&["--verify"], &p).0);
 
-        // A string in the program, changed after it was signed.
-        let mut bytes = std::fs::read(&p).unwrap();
-        let mid = bytes.len() / 2;
-        bytes[mid] ^= 0xff;
+        // A text in the program, changed after it was signed. A text, not just
+        // any byte: a changed load command makes a file nobody can sign. The
+        // program is this test's own, so the text is certain to be in it.
+        let text = std::hint::black_box("easybtx: the text this test changes").as_bytes();
+        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let p = tmp.path().join("btx-cli");
+        std::fs::write(&p, &bytes).unwrap();
+        ensure_signed(&p, tmp.path());
+        bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(text.len()).position(|w| w == text).unwrap();
+        bytes[at] ^= 0x20;
         std::fs::write(&p, &bytes).unwrap();
         assert!(!codesign(&["--verify"], &p).0, "the premise: broken");
         ensure_signed(&p, tmp.path());
