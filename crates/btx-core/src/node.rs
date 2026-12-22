@@ -1670,8 +1670,8 @@ where
 ///
 /// The two `DYLD_VERSIONED_*` variables override in the same way when the
 /// other copy is newer, so they go too. macOS itself drops all of these for a
-/// hardened-runtime process; the engine is signed ad-hoc without it, which is
-/// why they reach it.
+/// hardened-runtime process, which the engine of a notarized app is; an engine
+/// signed ad hoc is not one, and they reach it.
 pub const MACOS_DYLD_OVERRIDES: [&str; 4] = [
     "DYLD_FRAMEWORK_PATH",
     "DYLD_LIBRARY_PATH",
@@ -3455,16 +3455,61 @@ pub fn mirror_load_wanted(
         && !operator_forbids_mirror
 }
 
-/// macOS SIGKILLs a downloaded binary with "Code Signature Invalid" at exec when
-/// a release-signed app spawns it and the kernel rejects the binary's existing
-/// signature (the BTX binaries ship ad-hoc-signed from upstream CI; that signing
-/// context is not trusted at exec under a non-dev parent). Re-signing the binary
-/// ad-hoc on THIS machine produces a signature the kernel accepts, so the spawned
-/// btxd is not killed. Idempotent + best-effort: a failure is logged, not fatal
-/// (the spawn surfaces any real problem). No-op off macOS, where this doesn't apply.
+/// Does the file carry a signature somebody put there on purpose, and is it
+/// intact? macOS only.
+///
+/// `codesign --verify` answers "intact": every page of the file matches its
+/// signature, and the certificate, when there is one, is one this Mac trusts.
+/// It does not ask the network.
+///
+/// The one intact signature that does not count is the linker's own
+/// (`linker-signed`). Every arm64 link gets it, so it says that nobody has
+/// signed the file yet: a self-built btxd straight out of its build folder.
 #[cfg(target_os = "macos")]
-pub fn ensure_adhoc_signed(path: &Path, datadir: &Path) {
+fn has_a_signature_to_keep(path: &Path) -> bool {
+    let codesign = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    if codesign(&["--verify"]).is_none() {
+        return false;
+    }
+    // `codesign --display` writes its report to stderr. Only the line with the
+    // flags is read: the report also names the file's path.
+    codesign(&["--display", "--verbose=2"]).is_some_and(|o| {
+        !String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .any(|l| l.starts_with("CodeDirectory ") && l.contains("linker-signed"))
+    })
+}
+
+/// Make sure the kernel accepts the file at exec: keep the signature it has,
+/// or sign it ad hoc on this machine when it has none that is worth keeping
+/// ([`has_a_signature_to_keep`]).
+///
+/// WHY SIGN AT ALL. macOS SIGKILLs a binary with "Code Signature Invalid" at
+/// exec when its signature is missing or does not match the file, which is
+/// what a self-built or a patched engine looks like. An ad-hoc signature made
+/// here is one the kernel accepts.
+///
+/// WHY A GOOD SIGNATURE IS LEFT ALONE. Until 0.10.1 this signed btxd and
+/// btx-cli again on every start and every install, whatever they carried. In a
+/// notarized app they carry the Developer ID signature with the hardened
+/// runtime, and `codesign --force --sign -` replaces both: the engine that
+/// then runs is not the one Apple checked.
+///
+/// Best effort: a failure is logged, not fatal (the spawn surfaces any real
+/// problem). No-op off macOS, where this doesn't apply.
+#[cfg(target_os = "macos")]
+pub fn ensure_signed(path: &Path, datadir: &Path) {
     use std::io::Write;
+    if has_a_signature_to_keep(path) {
+        return;
+    }
     let problem = match std::process::Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
         .arg(path)
@@ -3495,7 +3540,7 @@ pub fn ensure_adhoc_signed(path: &Path, datadir: &Path) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn ensure_adhoc_signed(_path: &Path, _datadir: &Path) {}
+pub fn ensure_signed(_path: &Path, _datadir: &Path) {}
 
 /// Returns the path of the pidfile EasyBTX writes into `datadir`.
 /// Pure helper — testable without touching the filesystem.
@@ -4790,11 +4835,12 @@ impl NodeController {
         // Detect + clear any orphaned daemon from a previous run.
         Self::stop_stale(datadir, btx_cli, Some(conf).filter(|c| c.is_file())).await;
 
-        // macOS rejects the upstream binaries' signature at exec and SIGKILLs
-        // them ("Code Signature Invalid") when our release app spawns them.
-        // Re-sign ad-hoc on this machine first so btxd/btx-cli actually launch.
-        ensure_adhoc_signed(btxd, datadir);
-        ensure_adhoc_signed(btx_cli, datadir);
+        // macOS SIGKILLs a binary whose signature is missing or broken ("Code
+        // Signature Invalid"). Sign those ad hoc first so btxd and btx-cli
+        // actually launch; a good signature, a release's Developer ID one
+        // above all, stays as it is.
+        ensure_signed(btxd, datadir);
+        ensure_signed(btx_cli, datadir);
 
         let (prog, args, envs) = build_node_command(btxd, datadir, conf, backend);
         let mut cmd = Command::new(&prog);
@@ -5373,6 +5419,121 @@ mod tests {
     // is the discriminator that keeps the node app from bouncing a node that
     // a live app is actively supervising (which would fight that app's own
     // recovery restarts).
+
+    /// `codesign` on a file, for the signature tests: did it work, and what
+    /// did it say.
+    #[cfg(target_os = "macos")]
+    fn codesign(args: &[&str], path: &Path) -> (bool, String) {
+        let o = std::process::Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    /// A copy of a small Mach-O program that macOS ships, so it starts out
+    /// signed with a certificate (Apple's).
+    #[cfg(target_os = "macos")]
+    fn certificate_signed_program(dir: &Path) -> PathBuf {
+        let p = dir.join("btxd");
+        std::fs::write(&p, std::fs::read("/usr/bin/true").unwrap()).unwrap();
+        assert!(codesign(&["--verify"], &p).0, "the premise: it is intact");
+        p
+    }
+
+    /// THE NOTARIZED ENGINE KEEPS ITS SIGNATURE. A start and an install used
+    /// to sign btxd again ad hoc whatever it carried, which takes a Developer
+    /// ID signature and the hardened runtime off.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_certificate_signature_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = certificate_signed_program(tmp.path());
+        let before = std::fs::read(&p).unwrap();
+        ensure_signed(&p, tmp.path());
+        assert!(std::fs::read(&p).unwrap() == before, "the file was changed");
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(!report.contains("adhoc"), "{report}");
+    }
+
+    /// The same for an ad-hoc signature made on purpose, the hardened runtime
+    /// flag included, so a test build runs as it was signed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_deliberate_ad_hoc_signature_keeps_its_hardened_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = certificate_signed_program(tmp.path());
+        assert!(codesign(&["--force", "--options", "runtime", "--sign", "-"], &p).0);
+        let before = std::fs::read(&p).unwrap();
+        ensure_signed(&p, tmp.path());
+        assert!(std::fs::read(&p).unwrap() == before, "the file was changed");
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(report.contains("(adhoc,runtime)"), "{report}");
+    }
+
+    /// What signing was added for still happens: a file with no signature, and
+    /// one whose bytes no longer match it, leave with one the kernel accepts.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_missing_or_broken_signature_is_replaced_by_an_ad_hoc_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = certificate_signed_program(tmp.path());
+        assert!(codesign(&["--remove-signature"], &p).0);
+        assert!(!codesign(&["--verify"], &p).0, "the premise: unsigned");
+        ensure_signed(&p, tmp.path());
+        assert!(codesign(&["--verify"], &p).0);
+
+        // A text in the program, changed after it was signed. A text, not just
+        // any byte: a changed load command makes a file nobody can sign. The
+        // program is this test's own, so the text is certain to be in it.
+        let text = std::hint::black_box("easybtx: the text this test changes").as_bytes();
+        let mut bytes = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let p = tmp.path().join("btx-cli");
+        std::fs::write(&p, &bytes).unwrap();
+        ensure_signed(&p, tmp.path());
+        bytes = std::fs::read(&p).unwrap();
+        let at = bytes.windows(text.len()).position(|w| w == text).unwrap();
+        bytes[at] ^= 0x20;
+        std::fs::write(&p, &bytes).unwrap();
+        assert!(!codesign(&["--verify"], &p).0, "the premise: broken");
+        ensure_signed(&p, tmp.path());
+        assert!(codesign(&["--verify"], &p).0);
+        assert!(!tmp.path().join("easybtx-codesign.log").exists());
+    }
+
+    /// A self-built engine carries the linker's signature and nothing else.
+    /// It is signed here once, as before, and then left alone. The test
+    /// program itself is such a file.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_self_built_engine_is_signed_once_and_then_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("btxd");
+        std::fs::copy(std::env::current_exe().unwrap(), &p).unwrap();
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(report.contains("linker-signed"), "the premise: {report}");
+        ensure_signed(&p, tmp.path());
+        let (_, report) = codesign(&["--display", "--verbose=2"], &p);
+        assert!(!report.contains("linker-signed"), "{report}");
+        let once = std::fs::metadata(&p).unwrap();
+        ensure_signed(&p, tmp.path());
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().ino(), once.ino());
+    }
+
+    /// A file codesign cannot sign is reported where the start error points.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_cannot_be_signed_is_logged() {
+        let tmp = tempfile::tempdir().unwrap();
+        ensure_signed(&tmp.path().join("not-there"), tmp.path());
+        let log = std::fs::read_to_string(tmp.path().join("easybtx-codesign.log")).unwrap();
+        assert!(log.contains("not-there"), "{log}");
+    }
 
     #[test]
     fn holder_reparented_to_init_is_orphaned() {

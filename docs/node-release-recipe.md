@@ -1087,7 +1087,12 @@ anything is signed, published or flipped live:
    `.deb` and `.AppImage` layouts, which is what proves the `$ORIGIN` library
    vendoring survived packaging.
 
-4. **Mac locally** — there is no Mac node CI:
+4. **Mac locally** — there is no Mac node CI. Since the first signed release the
+   build is made by `apps/node/scripts/release-macos.sh`
+   ([mac-signing.md](mac-signing.md)): it builds, signs, notarizes and staples,
+   and makes the .dmg and the updater tarball under their release names. The
+   staging rules below hold for it unchanged. By hand, and NOT signed by Apple,
+   it was:
    ```bash
    cd apps/node && TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/easybtx.key)" \
      TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" npx tauri build --bundles app,updater

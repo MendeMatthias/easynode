@@ -263,8 +263,9 @@ pub fn resolve_bundled_node_bin(
 }
 
 /// Self-contained, dependency-free provisioning: copy the bundled node binaries
-/// into the deterministic install dir, make them executable + ad-hoc sign them
-/// (so macOS doesn't SIGKILL an unsigned Mach-O), and write the miner conf.
+/// into the deterministic install dir, make them executable and signed
+/// (`node::ensure_signed`, so macOS doesn't SIGKILL an unsigned Mach-O), and
+/// write the miner conf.
 ///
 /// This produces the SAME `FaststartResult` the python installer would, so the
 /// rest of `first_run_setup` (node start, `ensure_snapshot_loaded`, mining) is
@@ -299,16 +300,17 @@ pub fn provision_from_bundle(
             continue;
         }
         let dst = install_bin.join(&fname);
-        std::fs::copy(&src, &dst).map_err(|e| AppError::Process(format!("copy {fname}: {e}")))?;
-        drop_download_mark(&dst);
+        // A new file, never the old one overwritten: macOS remembers a
+        // signature per file, and kills a program whose file was rewritten
+        // under it. Signing again used to hide that by making a new file.
+        replace_file(&src, &dst)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
         }
-        // Re-sign on THIS machine so the kernel accepts the exec (matches what the
-        // python installer + NodeController do for downloaded binaries).
-        crate::node::ensure_adhoc_signed(&dst, datadir);
+        // So the kernel accepts the exec (NodeController does the same).
+        crate::node::ensure_signed(&dst, datadir);
     }
 
     // Write the miner faststart.conf (bootstrap peers appended by the caller).
@@ -728,10 +730,10 @@ pub fn resolve_bundled_node_pkg(
 }
 
 /// Whether the file at `path` starts with a Mach-O magic (thin, 64-bit, or fat,
-/// either endianness). Used to decide what to ad-hoc re-sign inside a node
+/// either endianness). Used to decide what must be signed inside a node
 /// package: the v0.32.12 `bin/` wrappers are scripts (codesign would just
 /// error) while `libexec/*.real` are the actual Mach-O daemons macOS SIGKILLs
-/// without a locally-acceptable signature. Best-effort: unreadable → false.
+/// without a good signature. Best-effort: unreadable → false.
 pub(crate) fn is_macho(path: &Path) -> bool {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -767,9 +769,8 @@ pub(crate) fn is_macho(path: &Path) -> bool {
 /// The same package without the mark installs and starts in the same run.
 ///
 /// The files are this app's own engine, copied by this app out of its own
-/// bundle, which is what the person opened. The ad-hoc signature the installer
-/// puts on btxd says the same thing to the kernel that this says to
-/// Gatekeeper. Nothing outside the install folder is touched.
+/// bundle, which is what the person opened. Nothing outside the install
+/// folder is touched.
 ///
 /// Best effort: a mark that cannot be removed leaves the file as it was, and
 /// the version check that follows the copy reports the start that hangs.
@@ -897,8 +898,9 @@ fn copy_tree(src: &Path, dst: &Path) -> AppResult<()> {
 /// `bin/` launcher wrappers + `libexec/*.real` Mach-O daemons + metal shader
 /// libs). Copies the tree into `install_root` (the caller computes it via
 /// [`install_dir`]), marks everything under `bin/` and `libexec/` executable,
-/// ad-hoc re-signs every Mach-O so the kernel accepts the exec (the wrapper
-/// scripts are skipped — codesign can't sign a shell script), and writes
+/// signs every Mach-O there that has no good signature so the kernel accepts
+/// the exec (the wrapper scripts are skipped — codesign can't sign a shell
+/// script), and writes
 /// `conf_contents` as the faststart conf.
 ///
 /// Produces the same [`FaststartResult`] shape as [`provision_from_bundle`], so
@@ -1131,11 +1133,12 @@ fn verify_btxd_reports_tag_within(
 }
 
 /// Make one installed file runnable when it is one that runs: mark it
-/// executable and, on macOS, sign it.
+/// executable and, on macOS, signed.
 ///
 /// `bin/` holds the launcher wrappers, `libexec/` the real daemons; the
-/// files directly in them need +x. Only genuine Mach-Os get re-signed (the
-/// kernel only SIGKILLs Mach-Os; signing a script is an error, not a no-op).
+/// files directly in them need +x. Only genuine Mach-Os are looked at (the
+/// kernel only SIGKILLs Mach-Os; signing a script is an error, not a no-op),
+/// and one with a good signature keeps it.
 /// A file anywhere else (a library, a shader) is data and is left alone.
 pub(crate) fn finish_engine_file(install_root: &Path, path: &Path, datadir: &Path) {
     let runs = ["bin", "libexec"]
@@ -1150,7 +1153,7 @@ pub(crate) fn finish_engine_file(install_root: &Path, path: &Path, datadir: &Pat
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
     }
     if is_macho(path) {
-        crate::node::ensure_adhoc_signed(path, datadir);
+        crate::node::ensure_signed(path, datadir);
     }
 }
 

@@ -43,10 +43,19 @@
 //! WHAT THE CHECK DOES NOT SEE: a file of the right size with the wrong
 //! bytes. That is left to the loader's signature.
 //!
-//! SIZES THAT MAY DIFFER. A Mach-O file is signed again on the machine it is
-//! installed on, which changes its size, so a size difference on a Mach-O
-//! file is not damage (and a cut-off Mach-O is therefore not seen). `.pyc`
-//! files are Python's own cache and are left out of the list.
+//! SIZES THAT MAY DIFFER. A Mach-O file with no good signature of its own is
+//! signed on the machine it is installed on (`node::ensure_signed`; up to
+//! 0.10.1 every one was), which changes its size, so a size difference on a
+//! Mach-O file is not damage (and a cut-off Mach-O is therefore not seen).
+//! `.pyc` files are Python's own cache and are left out of the list.
+//!
+//! ONE ENGINE, TWO SIGNATURES. The engine of a notarized app and that of an
+//! ad-hoc signed one differ in the size of every Mach-O, so a list written by
+//! an install of the one never matches the package of the other. They must
+//! not be mixed file by file: macOS refuses an ad-hoc signed library to a
+//! btxd that carries the hardened runtime. On macOS nothing is copied file by
+//! file ([`NotCopied::MacOs`]); whoever changes that has to compare the sizes
+//! of Mach-O files in the branch without a list too.
 
 use crate::error::{AppError, AppResult};
 use std::path::{Path, PathBuf};

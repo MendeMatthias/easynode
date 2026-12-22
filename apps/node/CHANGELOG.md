@@ -12,6 +12,11 @@ root).
   file faststart.conf includes already pins a signer key, the app no longer
   passes that key to the node again at start. The node refuses to start on
   a key pinned twice.
+- **On a Mac, the app leaves a good engine signature alone.** Until now it
+  signed the node engine again on every start, which would remove Apple's
+  signature. It now signs only an engine that has no valid signature, such as
+  one you built yourself. This prepares a Mac app that opens without the
+  "damaged" message.
 
 ## [0.10.1] - 2026-12-21 · mac + linux + windows
 
