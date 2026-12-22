@@ -112,3 +112,15 @@ copy opens without a warning. Those need the certificate.
 4. Repeat the update test from 0.10.1 with the notarized build.
 5. Never replace the files of a published version: installed apps and the feed
    name them. A signed build gets a new version number.
+
+## A release for the Mac alone
+
+The first signed release, 0.10.2, is a new download for the Mac and nothing
+else. The update feed stays at 0.10.1 on every platform, because it has one
+version for all of them: at 0.10.2 it would offer older Windows and Linux
+copies nothing, and without its Mac entry it would offer older Macs nothing.
+
+A Mac on 0.10.1 is not told about 0.10.2 and loses nothing: the signature only
+matters for a fresh download. A 0.10.2 app sees 0.10.1 in the feed as no update
+(`update_binding.rs`, `decide`). Every platform moves on together with the next
+full release, which must be 0.10.3 or higher.
