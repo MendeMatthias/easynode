@@ -13,10 +13,13 @@ root).
   passes that key to the node again at start. The node refuses to start on
   a key pinned twice.
 
-## [0.10.1] - 2026-12-21 · linux + windows (no mac build; the mac stays on the version it has)
+## [0.10.1] - 2026-12-21 · mac + linux + windows
 
 **One fix from the security audit (PR #275).** Nothing else changes: the
 engine is still BTX v0.34.18, and SwapNet is still off unless you switch it on.
+
+For the Mac this is the first build since 0.7.12, so a Mac gets everything from
+0.7.13 to 0.10.1 at once, engine v0.34.18 and SwapNet included.
 
 - **The conf checks read included files too.** A file that faststart.conf
   names with `includeconf=` is read by the node as part of faststart.conf.
